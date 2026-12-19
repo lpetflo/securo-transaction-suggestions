@@ -1,5 +1,5 @@
 {
-  "id": "your-name/securo-transaction-suggestions",
+  "id": "lpetflo/securo-transaction-suggestions",
   "name": {
     "en": "AI Transaction Suggestions",
     "de": "KI-Verbesserungen für Transaktionen"
@@ -8,11 +8,13 @@
     "en": "Reviews your transactions with your workspace's own AI agent and suggests better categories, payees, descriptions and notes. You accept, correct or decline each suggestion with feedback, and the plugin stores your decisions so the next review learns from them.",
     "de": "Prüft deine Transaktionen mit dem KI-Agenten deines Workspace und schlägt bessere Kategorien, Empfänger, Beschreibungen und Notizen vor. Du bestätigst, korrigierst oder lehnst jeden Vorschlag mit Feedback ab – das Plugin speichert deine Entscheidungen und lernt für die nächste Prüfung daraus."
   },
-  "version": "1.0.0",
-  "repository": "https://github.com/your-name/securo-transaction-suggestions",
+  "version": "0.1.0",
+  "repository": "https://github.com/lpetflo/securo-transaction-suggestions",
   "license": "MIT",
   "min_securo_version": "0.27.0",
-  "runtime": { "entrypoint": "suggestions.plugin:plugin" },
+  "runtime": {
+    "entrypoint": "suggestions.plugin:plugin"
+  },
   "api_scopes": [
     {
       "scope": "ai:write",
@@ -78,13 +80,19 @@
         },
         "entry": "ui/dist/index.js",
         "style": "ui/dist/index.css",
-        "nav": { "section": "analysis", "icon": "sparkles" }
+        "nav": {
+          "section": "analysis",
+          "icon": "sparkles"
+        }
       }
     ],
     "actions": [
       {
         "key": "analyze",
-        "name": { "en": "Analyze transactions", "de": "Transaktionen analysieren" },
+        "name": {
+          "en": "Analyze transactions",
+          "de": "Transaktionen analysieren"
+        },
         "description": {
           "en": "Asks your AI agent for suggestions on recent transactions and stores them for review.",
           "de": "Fragt deinen KI-Agenten nach Vorschlägen für aktuelle Transaktionen und speichert sie zur Prüfung."
@@ -93,7 +101,10 @@
       },
       {
         "key": "apply",
-        "name": { "en": "Accept a suggestion", "de": "Vorschlag annehmen" },
+        "name": {
+          "en": "Accept a suggestion",
+          "de": "Vorschlag annehmen"
+        },
         "description": {
           "en": "Applies the suggested change (or your correction) to the transaction and stores your feedback.",
           "de": "Übernimmt die vorgeschlagene Änderung (oder deine Korrektur) in die Transaktion und speichert dein Feedback."
@@ -102,7 +113,10 @@
       },
       {
         "key": "decline",
-        "name": { "en": "Decline a suggestion", "de": "Vorschlag ablehnen" },
+        "name": {
+          "en": "Decline a suggestion",
+          "de": "Vorschlag ablehnen"
+        },
         "description": {
           "en": "Marks the suggestion as declined and stores your feedback for future analyses.",
           "de": "Markiert den Vorschlag als abgelehnt und speichert dein Feedback für künftige Analysen."
@@ -113,7 +127,10 @@
     "integrations": [
       {
         "key": "schedule",
-        "name": { "en": "Scheduled analysis", "de": "Geplante Analyse" },
+        "name": {
+          "en": "Scheduled analysis",
+          "de": "Geplante Analyse"
+        },
         "description": {
           "en": "Optional: reviews recent transactions automatically once a day. You can always run an analysis from the plugin's page.",
           "de": "Optional: prüft aktuelle Transaktionen einmal täglich automatisch. Eine Analyse kannst du jederzeit auf der Plugin-Seite starten."
@@ -123,7 +140,10 @@
         "routines": [
           {
             "key": "analyze",
-            "name": { "en": "Review recent transactions", "de": "Aktuelle Transaktionen prüfen" },
+            "name": {
+              "en": "Review recent transactions",
+              "de": "Aktuelle Transaktionen prüfen"
+            },
             "description": {
               "en": "Looks at new transactions you haven't reviewed yet and stores suggestions for you.",
               "de": "Sieht sich neue, noch nicht geprüfte Transaktionen an und speichert Vorschläge für dich."

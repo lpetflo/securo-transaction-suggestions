@@ -16,11 +16,11 @@ It is built on Securo's plugin pages, plugin store and plugin actions ([issue #2
 - A Securo build that includes plugin pages, the plugin store, plugin actions and the plugin AI scope (`ai:write`). Set `PLUGINS_ENABLED=true` and run the `plugins` profile (the plugin runner), as for any plugin with code.
 - Agents enabled (`AGENTS_ENABLED=true`) with at least one AI agent connected to a provider you configured in Securo. The plugin never uses its own API key or contacts any AI service directly: completions run through your chosen agent and count toward the normal agent usage.
 
-> **Version note:** `min_securo_version` is set to `0.27.0` so the plugin can be tested against a local build. Once the plugin features are in an official release, set it to that release's version.
+> **Version note:** `min_securo_version` is set to `0.27.0` so the plugin can be tested against a local build. Once the plugin features are in an official release, set it to that release's version. The plugin itself starts at version `0.1.0`.
 
 ## Install
 
-1. Publish this folder as a public GitHub repository, add the `securo-plugin` topic and create a release (for example `v1.0.0`). Rename `your-name` in `securo-plugin.json` (`id` and `repository`) and in the plugin id references to your GitHub owner.
+1. Publish this folder as a public GitHub repository, add the `securo-plugin` topic and create a release (for example `v0.1.0`). Rename `lpetflo` in `securo-plugin.json` (`id` and `repository`) and in the plugin id references to your GitHub owner.
 2. In Securo, open the plugin catalog, find **AI Transaction Suggestions** and install it (workspace owners/managers only, since it has code).
 3. Open **Transaction suggestions** in the sidebar (under *Analysis*), or the plugin's page from the catalog.
 4. Go to **Settings** in the plugin page and pick which agent should analyze your transactions (or leave it on your default agent) and tune what it may suggest.

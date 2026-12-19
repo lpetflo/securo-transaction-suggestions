@@ -185,7 +185,7 @@ def context():
         securo={
             "api_url": "http://backend:8000/api",
             "workspace_id": "ws-1",
-            "plugin_id": "your-name/securo-transaction-suggestions",
+            "plugin_id": "lpetflo/securo-transaction-suggestions",
             "timezone": "UTC",
             "token": "sct_test",
         },
@@ -215,7 +215,7 @@ class PluginTestCase(unittest.TestCase):
 class ManifestAndPiecesTests(unittest.TestCase):
     def test_manifest_matches_the_files_in_the_repo(self):
         manifest = json.loads((ROOT / "securo-plugin.json").read_text())
-        self.assertEqual(manifest["id"], "your-name/securo-transaction-suggestions")
+        self.assertEqual(manifest["id"], "lpetflo/securo-transaction-suggestions")
         self.assertTrue(manifest["runtime"]["entrypoint"])
         contributes = manifest["contributes"]
         self.assertEqual([p["key"] for p in contributes["pages"]], ["suggestions"])
