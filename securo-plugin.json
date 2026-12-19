@@ -1,0 +1,138 @@
+{
+  "id": "your-name/securo-transaction-suggestions",
+  "name": {
+    "en": "AI Transaction Suggestions",
+    "de": "KI-Verbesserungen für Transaktionen"
+  },
+  "description": {
+    "en": "Reviews your transactions with your workspace's own AI agent and suggests better categories, payees, descriptions and notes. You accept, correct or decline each suggestion with feedback, and the plugin stores your decisions so the next review learns from them.",
+    "de": "Prüft deine Transaktionen mit dem KI-Agenten deines Workspace und schlägt bessere Kategorien, Empfänger, Beschreibungen und Notizen vor. Du bestätigst, korrigierst oder lehnst jeden Vorschlag mit Feedback ab – das Plugin speichert deine Entscheidungen und lernt für die nächste Prüfung daraus."
+  },
+  "version": "1.0.0",
+  "repository": "https://github.com/your-name/securo-transaction-suggestions",
+  "license": "MIT",
+  "min_securo_version": "0.27.0",
+  "runtime": { "entrypoint": "suggestions.plugin:plugin" },
+  "api_scopes": [
+    {
+      "scope": "ai:write",
+      "purpose": {
+        "en": "Asks one of your AI agents to analyze transactions and suggest improvements",
+        "de": "Bittet einen deiner KI-Agenten, Transaktionen zu analysieren und Verbesserungen vorzuschlagen"
+      }
+    },
+    {
+      "scope": "transactions:read",
+      "purpose": {
+        "en": "Reads transactions (description, payee, category, notes, amount, date) to review them",
+        "de": "Liest Transaktionen (Beschreibung, Empfänger, Kategorie, Notizen, Betrag, Datum), um sie zu prüfen"
+      }
+    },
+    {
+      "scope": "transactions:write",
+      "purpose": {
+        "en": "Applies a suggestion to the transaction only after you accept it",
+        "de": "Übernimmt einen Vorschlag erst dann in die Transaktion, wenn du ihn bestätigst"
+      }
+    },
+    {
+      "scope": "categories:read",
+      "purpose": {
+        "en": "Reads your categories and category groups so suggestions reuse existing ones",
+        "de": "Liest deine Kategorien und Kategoriegruppen, damit Vorschläge bestehende wiederverwenden"
+      }
+    },
+    {
+      "scope": "categories:write",
+      "purpose": {
+        "en": "Creates a new category when you accept a suggestion that needs one",
+        "de": "Legt eine neue Kategorie an, wenn du einen entsprechenden Vorschlag bestätigst"
+      }
+    },
+    {
+      "scope": "payees:read",
+      "purpose": {
+        "en": "Reads your payees so suggestions reuse existing ones",
+        "de": "Liest deine Empfänger, damit Vorschläge bestehende wiederverwenden"
+      }
+    },
+    {
+      "scope": "payees:write",
+      "purpose": {
+        "en": "Creates a new payee when you accept a suggestion that needs one",
+        "de": "Legt einen neuen Empfänger an, wenn du einen entsprechenden Vorschlag bestätigst"
+      }
+    }
+  ],
+  "contributes": {
+    "pages": [
+      {
+        "key": "suggestions",
+        "title": {
+          "en": "Transaction suggestions",
+          "de": "Transaktionsvorschläge"
+        },
+        "description": {
+          "en": "Review, accept, correct or decline the AI's suggestions and see what it learned from your feedback.",
+          "de": "Prüfe, bestätige, korrigiere oder lehne die Vorschläge der KI ab und sieh, was sie aus deinem Feedback gelernt hat."
+        },
+        "entry": "ui/dist/index.js",
+        "style": "ui/dist/index.css",
+        "nav": { "section": "analysis", "icon": "sparkles" }
+      }
+    ],
+    "actions": [
+      {
+        "key": "analyze",
+        "name": { "en": "Analyze transactions", "de": "Transaktionen analysieren" },
+        "description": {
+          "en": "Asks your AI agent for suggestions on recent transactions and stores them for review.",
+          "de": "Fragt deinen KI-Agenten nach Vorschlägen für aktuelle Transaktionen und speichert sie zur Prüfung."
+        },
+        "writes": true
+      },
+      {
+        "key": "apply",
+        "name": { "en": "Accept a suggestion", "de": "Vorschlag annehmen" },
+        "description": {
+          "en": "Applies the suggested change (or your correction) to the transaction and stores your feedback.",
+          "de": "Übernimmt die vorgeschlagene Änderung (oder deine Korrektur) in die Transaktion und speichert dein Feedback."
+        },
+        "writes": true
+      },
+      {
+        "key": "decline",
+        "name": { "en": "Decline a suggestion", "de": "Vorschlag ablehnen" },
+        "description": {
+          "en": "Marks the suggestion as declined and stores your feedback for future analyses.",
+          "de": "Markiert den Vorschlag als abgelehnt und speichert dein Feedback für künftige Analysen."
+        },
+        "writes": true
+      }
+    ],
+    "integrations": [
+      {
+        "key": "schedule",
+        "name": { "en": "Scheduled analysis", "de": "Geplante Analyse" },
+        "description": {
+          "en": "Optional: reviews recent transactions automatically once a day. You can always run an analysis from the plugin's page.",
+          "de": "Optional: prüft aktuelle Transaktionen einmal täglich automatisch. Eine Analyse kannst du jederzeit auf der Plugin-Seite starten."
+        },
+        "auth": "none",
+        "fields": [],
+        "routines": [
+          {
+            "key": "analyze",
+            "name": { "en": "Review recent transactions", "de": "Aktuelle Transaktionen prüfen" },
+            "description": {
+              "en": "Looks at new transactions you haven't reviewed yet and stores suggestions for you.",
+              "de": "Sieht sich neue, noch nicht geprüfte Transaktionen an und speichert Vorschläge für dich."
+            },
+            "every_minutes": 1440,
+            "timeout_seconds": 120
+          }
+        ]
+      }
+    ]
+  }
+}
