@@ -27,20 +27,26 @@ blindly and corrections teach the next run.
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from datetime import datetime, timedelta, timezone
 
-try:  # imported as part of the `suggestions` package by the runner
-    from . import schedule as sched
-except ImportError:  # pragma: no cover - loaded as a top-level module in some setups
-    import schedule as sched
+_schedule_module = None
+
+
+def _sched():
+    """Load the schedule helpers lazily: Accept/Decline don't need them and pay less import time."""
+    global _schedule_module
+    if _schedule_module is None:
+        try:  # imported as part of the `suggestions` package by the runner
+            from . import schedule as module
+        except ImportError:  # pragma: no cover - loaded as a top-level module in some setups
+            import schedule as module
+        _schedule_module = module
+    return _schedule_module
 
 SETTINGS_COLLECTION = "settings"
 SUGGESTIONS_COLLECTION = "suggestions"
@@ -257,7 +263,7 @@ def _now_iso() -> str:
 
 
 def _iso(moment: datetime | None) -> str | None:
-    return sched.iso_z(moment)
+    return _sched().iso_z(moment)
 
 
 def _local_today(api: SecuroApi):
@@ -282,6 +288,8 @@ def _clean_multiline(value, limit: int) -> str:
 
 
 def _new_key(prefix: str) -> str:
+    import uuid
+
     stamp = _now().strftime("%Y%m%dT%H%M%S")
     return f"{prefix}_{stamp}_{uuid.uuid4().hex[:8]}"
 
@@ -319,6 +327,8 @@ def load_settings(api: SecuroApi) -> tuple[dict, int | None]:
 
 
 def _parse_ai_json(text: str):
+    import re
+
     if not isinstance(text, str):
         return None
     cleaned = text.strip()
@@ -399,6 +409,8 @@ def _payee_index(payees):
 
 
 def _words(*texts) -> set:
+    import re
+
     found = set()
     for text in texts:
         for word in re.split(r"[^0-9A-Za-zÀ-ÿ]+", str(text or "").casefold()):
@@ -707,7 +719,8 @@ def _prune_reviewed(api: SecuroApi, today, lookback_days: int) -> None:
 
 def _month_of(tx) -> str:
     date = str(tx.get("date") or "")
-    if re.match(r"^\d{4}-\d{2}", date):
+    if (len(date) >= 7 and date[4] == "-" and date[:4].isascii() and date[:4].isdigit()
+            and date[5:7].isascii() and date[5:7].isdigit()):
         return date[:7]
     return "0000-00"
 
@@ -728,6 +741,8 @@ def _review_signature(tx, field: str, settings: dict) -> str:
         "guidance": settings.get("guidance") or "",
         "agent_id": settings.get("agent_id"),
     }
+    import hashlib
+
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:32]
 
@@ -1073,7 +1088,7 @@ def load_schedule(api: SecuroApi) -> tuple[dict, int | None]:
     record = store_get(api, SETTINGS_COLLECTION, SCHEDULE_KEY)
     raw = record.get("data") if record and isinstance(record.get("data"), dict) else {}
     version = record.get("version") if record else None
-    return sched.normalize_schedule(raw), version
+    return _sched().normalize_schedule(raw), version
 
 
 def load_schedule_state(api: SecuroApi) -> dict:
@@ -1097,12 +1112,12 @@ def _next_trigger_after(schedule: dict, tz, now_utc: datetime) -> tuple[datetime
     start = schedule.get("window_start") or ""
     end = schedule.get("window_end") or ""
     if cron_text:
-        cron = sched.parse_cron(cron_text)
+        cron = _sched().parse_cron(cron_text)
         if window_enabled:
-            return sched.next_cron_in_window(cron, now_utc, tz, start, end), "cron"
+            return _sched().next_cron_in_window(cron, now_utc, tz, start, end), "cron"
         return cron.next_after(now_utc, tz), "cron"
     if window_enabled:
-        return sched.next_window_open(now_utc, tz, start, end), "window"
+        return _sched().next_window_open(now_utc, tz, start, end), "window"
     return None, None
 
 
@@ -1161,12 +1176,12 @@ def _record_batch_summary(state: dict, run: dict | None, now_utc: datetime) -> N
 def preview_schedule(api: SecuroApi, args: dict) -> dict:
     raw = args.get("schedule") if isinstance(args, dict) else None
     if isinstance(raw, dict):
-        schedule = sched.normalize_schedule(raw)
+        schedule = _sched().normalize_schedule(raw)
     else:
         schedule, _ = load_schedule(api)
-    error = sched.validate_schedule(schedule)
+    error = _sched().validate_schedule(schedule)
     now = _utc_now()
-    runs = sched.next_runs(schedule, api.timezone, now) if error is None else []
+    runs = _sched().next_runs(schedule, api.timezone, now) if error is None else []
     return {
         "ok": error is None,
         "error": error,
@@ -1187,16 +1202,16 @@ def _run_scheduled(
     today,
 ) -> tuple[dict, datetime | None]:
     """One scheduled routine call: consume due triggers, loop batches inside the window, save state."""
-    tz = sched.get_zone(api.timezone)
+    tz = _sched().get_zone(api.timezone)
     deadline = _monotonic() + ROUTINE_BUDGET_SECONDS
     cron_text = schedule.get("cron") or ""
     window_enabled = bool(schedule.get("window_enabled"))
     window_start = schedule.get("window_start") or ""
     window_end = schedule.get("window_end") or ""
-    fingerprint = sched.schedule_fingerprint(schedule)
+    fingerprint = _sched().schedule_fingerprint(schedule)
 
     def window_open(moment: datetime) -> bool:
-        return window_enabled and sched.window_contains(moment.astimezone(tz), window_start, window_end)
+        return window_enabled and _sched().window_contains(moment.astimezone(tz), window_start, window_end)
 
     def next_trigger(after: datetime) -> tuple[datetime | None, str | None]:
         return _next_trigger_after(schedule, tz, after)
@@ -1206,7 +1221,7 @@ def _run_scheduled(
             recheck = after + timedelta(seconds=WINDOW_RECHECK_SECONDS)
             if window_open(recheck):
                 return recheck, "window"
-            return sched.next_window_open(after, tz, window_start, window_end), "window"
+            return _sched().next_window_open(after, tz, window_start, window_end), "window"
         return next_trigger(after)
 
     state["timezone"] = api.timezone
@@ -1222,7 +1237,7 @@ def _run_scheduled(
         save_schedule_state(api, state)
         return state, None
 
-    error = sched.validate_schedule(schedule)
+    error = _sched().validate_schedule(schedule)
     if error is not None:
         if state.get("cycle"):
             _finish_cycle(state, "config_error", now_utc)
@@ -1234,7 +1249,7 @@ def _run_scheduled(
         save_schedule_state(api, state)
         return state, None
 
-    cron = sched.parse_cron(cron_text) if cron_text else None
+    cron = _sched().parse_cron(cron_text) if cron_text else None
 
     if state.get("config_fingerprint") != fingerprint:
         if state.get("cycle"):
@@ -1258,15 +1273,15 @@ def _run_scheduled(
     if cron is not None:
         latest = cron.latest_on_or_before(now_utc, tz)
         if latest is not None:
-            last_slot = sched.parse_iso(state.get("last_slot"))
+            last_slot = _sched().parse_iso(state.get("last_slot"))
             if last_slot is None or latest > last_slot:
                 state["last_slot"] = _iso(latest)
-                if window_enabled and not sched.occurrence_in_window(latest, tz, window_start, window_end):
+                if window_enabled and not _sched().occurrence_in_window(latest, tz, window_start, window_end):
                     state["last_skipped_at"] = _iso(latest)
                 else:
                     slot_due = True
 
-    retry_at = sched.parse_iso(state.get("retry_after"))
+    retry_at = _sched().parse_iso(state.get("retry_after"))
     retry_mode = state.get("retry_mode") or ("loop" if state.get("cycle") else "single")
     in_retry = state.get("phase") == "retry" and retry_at is not None
     cycle = state.get("cycle") if isinstance(state.get("cycle"), dict) else None
@@ -1305,7 +1320,7 @@ def _run_scheduled(
         elif window_open(now_utc) and (slot_due or not cron_text):
             blocked = state.get("phase") == "config_error" and not slot_due
             if blocked:
-                resume_at = sched.parse_iso(state.get("next_run_at"))
+                resume_at = _sched().parse_iso(state.get("next_run_at"))
                 blocked = resume_at is not None and now_utc < resume_at
             if not blocked:
                 cycle = _new_cycle(now_utc, "cron" if slot_due else "window")
@@ -1492,7 +1507,7 @@ def _run_manual_routine(
         _record_batch_summary(state, run, now_utc)
         state["last_error"] = None
         save_schedule_state(api, state)
-    hint = sched.parse_iso(state.get("next_run_at"))
+    hint = _sched().parse_iso(state.get("next_run_at"))
     return state, hint
 
 
@@ -1687,8 +1702,8 @@ class Plugin:
         api = SecuroApi(context)
         schedule, _ = load_schedule(api)
         stored = load_schedule_state(api)
-        now_utc = sched.parse_iso(params.get("now")) or _utc_now()
-        tz = sched.get_zone(api.timezone)
+        now_utc = _sched().parse_iso(params.get("now")) or _utc_now()
+        tz = _sched().get_zone(api.timezone)
         today = now_utc.astimezone(tz).date()
         scheduled = params.get("scheduled", True) is not False
         try:

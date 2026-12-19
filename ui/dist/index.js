@@ -779,19 +779,36 @@
     return value ? { value: value } : s.proposed
   }
 
+  function restoreSuggestion(original, edit, feedback) {
+    replaceSuggestion(original)
+    if (edit) state.edits[original.id] = edit
+    if (feedback) state.feedback[original.id] = feedback
+  }
+
   async function acceptSuggestion(s) {
     if (state.busy || !canWrite()) return
+    var proposal = finalProposal(s)
+    var feedback = state.feedback[s.id] || ''
+    var edit = state.edits[s.id] ? Object.assign({}, state.edits[s.id]) : null
+    // Act on the card at once; the action call still has to finish on the
+    // server, and an error puts the card back exactly as it was.
+    var optimistic = Object.assign({}, s, {
+      status: 'accepted', proposed: proposal, feedback: feedback.trim(),
+      decided_at: new Date().toISOString(), applied: true,
+    })
     state.busy = s.id + ':accept'
+    replaceSuggestion(optimistic)
     render()
     try {
       var result = await bridge.action.call('apply', {
         suggestion_id: s.id,
-        proposed: finalProposal(s),
-        feedback: state.feedback[s.id] || '',
+        proposed: proposal,
+        feedback: feedback,
       })
-      replaceSuggestion(result && result.suggestion)
+      replaceSuggestion(result && result.suggestion ? result.suggestion : optimistic)
       bridge.toast(t('acceptedToast'), 'success')
     } catch (err) {
+      restoreSuggestion(s, edit, feedback)
       bridge.toast(err && err.message ? err.message : String(err), 'error')
     } finally {
       state.busy = null
@@ -801,16 +818,24 @@
 
   async function declineSuggestion(s) {
     if (state.busy || !canWrite()) return
+    var feedback = state.feedback[s.id] || ''
+    var edit = state.edits[s.id] ? Object.assign({}, state.edits[s.id]) : null
+    var optimistic = Object.assign({}, s, {
+      status: 'declined', feedback: feedback.trim(),
+      decided_at: new Date().toISOString(), applied: false,
+    })
     state.busy = s.id + ':decline'
+    replaceSuggestion(optimistic)
     render()
     try {
       var result = await bridge.action.call('decline', {
         suggestion_id: s.id,
-        feedback: state.feedback[s.id] || '',
+        feedback: feedback,
       })
-      replaceSuggestion(result && result.suggestion)
+      replaceSuggestion(result && result.suggestion ? result.suggestion : optimistic)
       bridge.toast(t('declinedToast'), 'success')
     } catch (err) {
+      restoreSuggestion(s, edit, feedback)
       bridge.toast(err && err.message ? err.message : String(err), 'error')
     } finally {
       state.busy = null
