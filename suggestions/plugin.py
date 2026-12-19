@@ -5,13 +5,21 @@ it `context.securo` (the backend API URL, the workspace id, timezone and a
 short-lived token with this manifest's scopes); everything else goes through
 that token and the plugin's own workspace store:
 
-- `action(params, context)` serves the plugin page: `analyze`, `apply`, `decline`
-- `routine(params, context)` runs the optional daily analysis
+- `action(params, context)` serves the plugin page: `analyze`, `apply`,
+  `decline` and `preview_schedule`
+- `routine(params, context)` runs automatic analyses according to the cron
+  expression and processing window stored in `settings / schedule`, looping
+  batches inside the window until work runs out, the window closes or its
+  time budget ends
 
 Store collections (all inside Securo's per-workspace plugin store):
 - `settings` / `config`: the person's options and guidance for the AI
+- `settings` / `schedule`: when automatic analysis runs (cron, window)
+- `schedule` / `state`: runtime state of the scheduler (read-only for the page)
 - `suggestions` / `<id>`: one document per suggestion, with its decision and feedback
 - `runs` / `<id>`: one document per analysis run (what happened, when, how many)
+- `reviewed` / `YYYY-MM:<transaction_id>`: which fields of a transaction the
+  AI already looked at under the current settings without suggesting a change
 
 Feedback is stored with every decision and the most relevant past decisions
 are sent to the AI with each analysis, so declined ideas are not repeated
@@ -19,18 +27,29 @@ blindly and corrections teach the next run.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
+try:  # imported as part of the `suggestions` package by the runner
+    from . import schedule as sched
+except ImportError:  # pragma: no cover - loaded as a top-level module in some setups
+    import schedule as sched
+
 SETTINGS_COLLECTION = "settings"
 SUGGESTIONS_COLLECTION = "suggestions"
 RUNS_COLLECTION = "runs"
+REVIEWED_COLLECTION = "reviewed"
+SCHEDULE_COLLECTION = "schedule"
 SETTINGS_KEY = "config"
+SCHEDULE_KEY = "schedule"
+SCHEDULE_STATE_KEY = "state"
 
 FIELDS = ("category", "payee", "description", "notes")
 DEFAULT_SETTINGS = {
@@ -49,6 +68,22 @@ PAST_DECISIONS_LIMIT = 40
 DECLINED_BLOCK_DAYS = 30
 PRUNE_KEEP_DECIDED = 300
 PRUNE_TRIGGER = 450
+RUNS_KEEP = 200
+REVIEWED_LIST_LIMIT = 500
+
+#: How long one scheduled routine call may keep processing batches. The
+#: manifest timeout is 570 s, leaving the runner time to collect the result.
+ROUTINE_BUDGET_SECONDS = 480
+#: Async cron slots that passed this recently before activation still fire.
+ACTIVATION_GRACE_SECONDS = 120
+#: Retry delays after an AI failure inside a window (seconds), last repeated.
+RETRY_BACKOFF_SECONDS = (60, 300, 900, 1800)
+#: Heartbeat Securo allows between routine calls without an earlier hint.
+HEARTBEAT_SECONDS = 15 * 60
+#: Pause before looking for new transactions again inside an open window.
+WINDOW_RECHECK_SECONDS = 15 * 60
+SCAN_PAGE_SIZE = 100
+MAX_SCAN_PAGES = 10
 
 SYSTEM_PROMPT = """You are a meticulous personal-finance assistant. You review bank transactions and propose concrete improvements to their category, payee, description or notes.
 
@@ -73,10 +108,23 @@ Include only the fields relevant to each suggestion, and only the suggestions wo
 class ApiError(Exception):
     """An HTTP error from Securo's API, with a safe message for the page."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, retry_after: int | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.retry_after = retry_after
+
+
+class AnalyzeConfigError(ValueError):
+    """A problem the person has to fix (no AI agent, invalid setup)."""
+
+
+class AnalyzeRetryable(ValueError):
+    """A temporary failure worth retrying after `retry_after` seconds."""
+
+    def __init__(self, message: str, retry_after: int | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class SecuroApi:
@@ -115,7 +163,11 @@ class SecuroApi:
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = _error_detail(exc)
-            raise ApiError(exc.code, detail) from None
+            retry_after = None
+            header = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
+            if header and str(header).strip().isdigit():
+                retry_after = max(1, min(int(str(header).strip()), 3600))
+            raise ApiError(exc.code, detail, retry_after=retry_after) from None
         except urllib.error.URLError as exc:
             raise ApiError(0, "Could not reach Securo: " + str(getattr(exc, "reason", exc))[:200]) from None
         except TimeoutError:
@@ -188,12 +240,24 @@ def store_delete(api: SecuroApi, collection: str, key: str, expected_version: in
 # --- small helpers ---------------------------------------------------------------
 
 
-def _now() -> datetime:
+def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _now() -> datetime:
+    return _utc_now()
 
 
 def _now_iso() -> str:
     return _now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso(moment: datetime | None) -> str | None:
+    return sched.iso_z(moment)
 
 
 def _local_today(api: SecuroApi):
@@ -609,6 +673,148 @@ def _prune(api: SecuroApi, records: list) -> list:
     return [r for r in records if r.get("key") not in removed]
 
 
+def _prune_runs(api: SecuroApi) -> None:
+    """Keep the newest RUNS_KEEP run documents so long loops stay inside the store cap."""
+    try:
+        rows = store_list(api, RUNS_COLLECTION, limit=RUNS_KEEP + 100)
+    except ApiError:
+        return
+    if len(rows) <= RUNS_KEEP:
+        return
+    for row in rows[: len(rows) - RUNS_KEEP]:
+        try:
+            store_delete(api, RUNS_COLLECTION, row["key"])
+        except ApiError:
+            continue
+
+
+def _prune_reviewed(api: SecuroApi, today, lookback_days: int) -> None:
+    """Drop reviewed-progress records older than the lookback window."""
+    cutoff = (today - timedelta(days=lookback_days)).isoformat()
+    try:
+        rows = store_list(api, REVIEWED_COLLECTION, limit=REVIEWED_LIST_LIMIT)
+    except ApiError:
+        return
+    for row in rows:
+        data = row.get("data") if isinstance(row.get("data"), dict) else {}
+        tx_date = str(data.get("tx_date") or "")[:10]
+        if tx_date and tx_date < cutoff:
+            try:
+                store_delete(api, REVIEWED_COLLECTION, row["key"])
+            except ApiError:
+                continue
+
+
+def _month_of(tx) -> str:
+    date = str(tx.get("date") or "")
+    if re.match(r"^\d{4}-\d{2}", date):
+        return date[:7]
+    return "0000-00"
+
+
+def _review_signature(tx, field: str, settings: dict) -> str:
+    """Identifies what the AI was asked about: the transaction's values, one field and the review settings."""
+    payload = {
+        "field": field,
+        "description": tx.get("description") or "",
+        "payee_id": tx.get("payee_id"),
+        "payee_name": _current_payee_label(tx),
+        "category_id": tx.get("category_id"),
+        "notes": tx.get("notes") or "",
+        "date": tx.get("date"),
+        "amount": None if tx.get("amount") is None else str(tx.get("amount")),
+        "fields": list(settings.get("fields") or []),
+        "min_confidence": settings.get("min_confidence"),
+        "guidance": settings.get("guidance") or "",
+        "agent_id": settings.get("agent_id"),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:32]
+
+
+class _ReviewedCache:
+    """Reviewed-progress records, loaded per transaction month so lists stay small."""
+
+    def __init__(self, api: SecuroApi):
+        self.api = api
+        self.months: dict[str, dict[str, dict]] = {}
+        self.complete: dict[str, bool] = {}
+
+    def _load(self, month: str) -> None:
+        if month in self.months:
+            return
+        rows = store_list(self.api, REVIEWED_COLLECTION, prefix=month + ":", limit=REVIEWED_LIST_LIMIT)
+        bucket: dict[str, dict] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("key") or "")
+            tx_id = key.split(":", 1)[1] if ":" in key else key
+            data = row.get("data") if isinstance(row.get("data"), dict) else {}
+            bucket[tx_id] = {"key": key, "data": data, "version": row.get("version")}
+        self.months[month] = bucket
+        self.complete[month] = len(rows or []) < REVIEWED_LIST_LIMIT
+
+    def get(self, month: str, tx_id: str) -> dict | None:
+        self._load(month)
+        record = self.months[month].get(tx_id)
+        if record is None and not self.complete.get(month, True):
+            # A busy month has more records than one list returns: ask for this one directly.
+            key = month + ":" + tx_id
+            try:
+                row = store_get(self.api, REVIEWED_COLLECTION, key)
+            except ApiError:
+                row = None
+            if isinstance(row, dict):
+                data = row.get("data") if isinstance(row.get("data"), dict) else {}
+                record = {"key": key, "data": data, "version": row.get("version")}
+                self.months[month][tx_id] = record
+        return record
+
+    def matches(self, month: str, tx_id: str, field: str, signature: str) -> bool:
+        record = self.get(month, tx_id)
+        if not record:
+            return False
+        sigs = record["data"].get("sigs") if isinstance(record["data"], dict) else None
+        return isinstance(sigs, dict) and sigs.get(field) == signature
+
+    def mark(self, month: str, tx: dict, signatures: dict, checked_at: str) -> None:
+        tx_id = tx["id"]
+        self._load(month)
+        existing = self.get(month, tx_id)
+        key = month + ":" + tx_id
+        tx_date = str(tx.get("date") or "")
+        if existing:
+            data = dict(existing["data"])
+            data["sigs"] = dict(data.get("sigs") or {})
+            data["sigs"].update(signatures)
+            data.update({"transaction_id": tx_id, "tx_date": tx_date, "checked_at": checked_at})
+            version = existing.get("version")
+        else:
+            data = {"transaction_id": tx_id, "tx_date": tx_date, "sigs": dict(signatures), "checked_at": checked_at}
+            version = 0  # only if it still doesn't exist; a concurrent writer's record is merged below
+        try:
+            saved = store_put(self.api, REVIEWED_COLLECTION, key, data, version)
+        except ApiError as exc:
+            if exc.status != 409:
+                raise
+            fresh = store_get(self.api, REVIEWED_COLLECTION, key)
+            if isinstance(fresh, dict):
+                merged = dict(fresh.get("data") or {})
+                sigs = dict(merged.get("sigs") or {})
+                sigs.update(signatures)
+                merged.update({"transaction_id": tx_id, "tx_date": tx_date, "sigs": sigs, "checked_at": checked_at})
+                saved = store_put(self.api, REVIEWED_COLLECTION, key, merged, fresh.get("version"))
+                data = merged
+            else:
+                saved = store_put(self.api, REVIEWED_COLLECTION, key, data, 0)
+        self.months[month][tx_id] = {
+            "key": key,
+            "data": saved.get("data") if isinstance(saved, dict) and isinstance(saved.get("data"), dict) else data,
+            "version": saved.get("version") if isinstance(saved, dict) else None,
+        }
+
+
 # --- analysis --------------------------------------------------------------------
 
 
@@ -620,8 +826,23 @@ def _record_run(api: SecuroApi, run: dict) -> dict:
         return run
 
 
-def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
-    """Review recent transactions with the workspace's AI agent and store suggestions."""
+def analyze_batch(
+    api: SecuroApi,
+    context,
+    *,
+    trigger: str,
+    today=None,
+    deadline: float | None = None,
+    reviewed: "_ReviewedCache | None" = None,
+) -> tuple[dict, bool]:
+    """Review one batch of recent transactions; returns (run, more_may_be_waiting).
+
+    A transaction/field pair is skipped when it already has a suggestion or
+    when the AI looked at it under the same values and review settings and
+    suggested nothing (a `reviewed` record). After a successful answer every
+    asked pair that produced no suggestion gets such a record, so repeated
+    batches advance instead of asking again. Failed answers mark nothing.
+    """
     run_id = _new_key("run")
     started = _now_iso()
     run = {
@@ -637,18 +858,17 @@ def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
     }
     try:
         settings, _ = load_settings(api)
-        today = _local_today(api)
+        if today is None:
+            today = _local_today(api)
         since = (today - timedelta(days=settings["lookback_days"])).isoformat()
         params = {
-            "limit": 100,
+            "limit": SCAN_PAGE_SIZE,
             "from": since,
             "exclude_ignored": "true",
             "exclude_transfers": "true",
         }
         if not settings["include_categorized"]:
             params["uncategorized"] = "true"
-        page = api.request("GET", "/api/transactions", params=params)
-        items = page.get("items") if isinstance(page, dict) else []
 
         suggestion_records = store_list(api, SUGGESTIONS_COLLECTION, limit=500)
         suggestions = [r["data"] for r in suggestion_records if isinstance(r.get("data"), dict)]
@@ -656,26 +876,67 @@ def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
         for s in suggestions:
             if s.get("transaction_id") and s.get("field"):
                 seen_pairs.add((s.get("transaction_id"), s.get("field")))
+        if reviewed is None:
+            reviewed = _ReviewedCache(api)
 
-        candidates = []
-        for tx in items or []:
-            if not isinstance(tx, dict) or not tx.get("id"):
-                continue
-            if tx.get("splits"):
-                continue
-            if tx.get("transfer_pair_id"):
-                continue
-            open_fields = [f for f in settings["fields"] if (tx["id"], f) not in seen_pairs]
-            if not open_fields:
-                continue
-            candidates.append(tx)
-        # Uncategorized transactions first, newest first within each group.
-        candidates.sort(key=lambda tx: (tx.get("category_id") is not None,))
-        candidates = candidates[: settings["max_transactions"]]
+        limit = settings["max_transactions"]
+        candidates: list[dict] = []
+        pending: list[tuple[dict, str, list[str], dict]] = []
+        page_no = 1
+        more_pages_possible = False
+        while page_no <= MAX_SCAN_PAGES and len(candidates) < limit:
+            request_params = dict(params)
+            if page_no > 1:
+                request_params["page"] = page_no
+            page = api.request("GET", "/api/transactions", params=request_params)
+            items = page.get("items") if isinstance(page, dict) else []
+            items = items if isinstance(items, list) else []
+            for tx in items:
+                if not isinstance(tx, dict) or not tx.get("id"):
+                    continue
+                if tx.get("splits"):
+                    continue
+                if tx.get("transfer_pair_id"):
+                    continue
+                tx_id = tx["id"]
+                month = _month_of(tx)
+                open_fields = []
+                sigs = {}
+                for field in settings["fields"]:
+                    if (tx_id, field) in seen_pairs:
+                        continue
+                    signature = _review_signature(tx, field, settings)
+                    if reviewed.matches(month, tx_id, field, signature):
+                        continue
+                    open_fields.append(field)
+                    sigs[field] = signature
+                if not open_fields:
+                    continue
+                candidates.append(tx)
+                pending.append((tx, month, open_fields, sigs))
+            total = page.get("total") if isinstance(page, dict) else None
+            has_more_pages = len(items) >= SCAN_PAGE_SIZE and not (
+                isinstance(total, int) and page_no * SCAN_PAGE_SIZE >= total
+            )
+            if len(candidates) >= limit:
+                more_pages_possible = has_more_pages
+                break
+            if not has_more_pages:
+                break
+            page_no += 1
+
+        # Uncategorized transactions first, newest first within each group (API order).
+        collected = len(candidates)
+        order = sorted(range(collected), key=lambda i: (candidates[i].get("category_id") is not None,))
+        candidates = [candidates[i] for i in order][:limit]
+        pending = [pending[i] for i in order][:limit]
+        more_possible = collected > limit or (collected >= limit and more_pages_possible)
         run["scanned"] = len(candidates)
         if not candidates:
             run.update({"status": "done", "finished_at": _now_iso()})
-            return _record_run(api, run)
+            saved = _record_run(api, run)
+            _prune_runs(api)
+            return saved, False
 
         groups_raw = api.request("GET", "/api/category-groups")
         groups, categories = _visible_categories(groups_raw)
@@ -687,6 +948,9 @@ def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
             api, settings, candidates, categories, groups, list(payees_by_id.values()), past, today
         )
         ai_timeout = settings["ai_timeout_seconds"]
+        if deadline is not None:
+            remaining = deadline - _monotonic()
+            ai_timeout = max(5, min(ai_timeout, int(remaining) - 5))
         body = {
             "prompt": prompt,
             "system": SYSTEM_PROMPT,
@@ -699,17 +963,21 @@ def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
             answer = api.request("POST", "/api/plugin-ai/complete", body=body, timeout=ai_timeout + 10)
         except ApiError as exc:
             if exc.status == 409:
-                raise ValueError(
+                raise AnalyzeConfigError(
                     "No AI agent is available. Create an agent with an AI provider in Securo first, "
                     "then pick it in this plugin's settings."
                 ) from None
-            raise ValueError(exc.message) from None
+            if exc.status == 429:
+                raise AnalyzeRetryable(exc.message, retry_after=exc.retry_after) from None
+            if exc.status in (0, 408, 425) or exc.status >= 500:
+                raise AnalyzeRetryable(exc.message or "The AI did not answer in time.") from None
+            raise AnalyzeConfigError(exc.message) from None
 
         text = answer.get("text") if isinstance(answer, dict) else ""
         run["agent_name"] = answer.get("agent_name") if isinstance(answer, dict) else None
         parsed = _parse_ai_json(text if isinstance(text, str) else "")
         if not isinstance(parsed, dict) or not isinstance(parsed.get("suggestions"), list):
-            raise ValueError("The AI didn't answer with the JSON list of suggestions. Try again or pick another agent.")
+            raise AnalyzeRetryable("The AI didn't answer with the JSON list of suggestions. Try again or pick another agent.")
 
         tx_by_id = {tx["id"]: tx for tx in candidates}
         by_pair = {}
@@ -763,18 +1031,469 @@ def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
             }
             store_put(api, SUGGESTIONS_COLLECTION, suggestion_id, doc)
             created += 1
+
+        marked_at = _now_iso()
+        for tx, month, open_fields, sigs in pending:
+            remaining_sigs = {f: sigs[f] for f in open_fields if (tx["id"], f) not in by_pair}
+            if remaining_sigs:
+                reviewed.mark(month, tx, remaining_sigs, marked_at)
+        _prune_reviewed(api, today, settings["lookback_days"])
+
         run.update({"status": "done", "finished_at": _now_iso(), "suggested": created})
         saved_run = _record_run(api, run)
+        _prune_runs(api)
         if suggestion_records:
             _prune(api, suggestion_records)
-        return saved_run
-    except Exception as exc:  # noqa: BLE001 - recorded, then told to the person
+        return saved_run, more_possible
+    except Exception as exc:  # noqa: BLE001 - recorded, then raised to the caller
         message = str(exc)[:500] or "The analysis failed."
         run.update({"status": "failed", "finished_at": _now_iso(), "error": message})
         _record_run(api, run)
-        if isinstance(exc, ValueError):
+        _prune_runs(api)
+        if isinstance(exc, (AnalyzeConfigError, AnalyzeRetryable)):
+            exc.run = run
+        raise
+
+
+def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
+    """Review recent transactions with the workspace's AI agent and store suggestions."""
+    try:
+        run, _ = analyze_batch(api, context, trigger=trigger)
+        return run
+    except (AnalyzeConfigError, AnalyzeRetryable):
+        raise
+    except Exception as exc:  # noqa: BLE001 - told to the person as a plain message
+        raise ValueError(str(exc)[:500] or "The analysis failed.") from None
+
+
+# --- scheduling --------------------------------------------------------------------
+
+
+def load_schedule(api: SecuroApi) -> tuple[dict, int | None]:
+    record = store_get(api, SETTINGS_COLLECTION, SCHEDULE_KEY)
+    raw = record.get("data") if record and isinstance(record.get("data"), dict) else {}
+    version = record.get("version") if record else None
+    return sched.normalize_schedule(raw), version
+
+
+def load_schedule_state(api: SecuroApi) -> dict:
+    record = store_get(api, SCHEDULE_COLLECTION, SCHEDULE_STATE_KEY)
+    data = record.get("data") if record and isinstance(record.get("data"), dict) else {}
+    return dict(data)
+
+
+def save_schedule_state(api: SecuroApi, state: dict) -> None:
+    try:
+        store_put(api, SCHEDULE_COLLECTION, SCHEDULE_STATE_KEY, state)
+    except ApiError:
+        # Losing a state note is not worth failing a run over: the next call
+        # recomputes the schedule and progress lives in its own records.
+        pass
+
+
+def _next_trigger_after(schedule: dict, tz, now_utc: datetime) -> tuple[datetime | None, str | None]:
+    cron_text = schedule.get("cron") or ""
+    window_enabled = bool(schedule.get("window_enabled"))
+    start = schedule.get("window_start") or ""
+    end = schedule.get("window_end") or ""
+    if cron_text:
+        cron = sched.parse_cron(cron_text)
+        if window_enabled:
+            return sched.next_cron_in_window(cron, now_utc, tz, start, end), "cron"
+        return cron.next_after(now_utc, tz), "cron"
+    if window_enabled:
+        return sched.next_window_open(now_utc, tz, start, end), "window"
+    return None, None
+
+
+def _baseline_slot(cron, tz, now_utc: datetime) -> datetime | None:
+    """The last cron occurrence to treat as already handled when a schedule starts or changes."""
+    latest = cron.latest_on_or_before(now_utc, tz)
+    if latest is not None and (now_utc - latest) <= timedelta(seconds=ACTIVATION_GRACE_SECONDS):
+        return cron.latest_on_or_before(latest - timedelta(seconds=1), tz)
+    return latest
+
+
+def _retry_delay(failures_before: int, override: int | None = None) -> int:
+    if override:
+        return max(15, min(int(override), 3600))
+    index = max(0, min(failures_before, len(RETRY_BACKOFF_SECONDS) - 1))
+    return RETRY_BACKOFF_SECONDS[index]
+
+
+def _new_cycle(now_utc: datetime, trigger: str) -> dict:
+    return {
+        "id": _new_key("cycle"),
+        "started_at": _iso(now_utc),
+        "trigger": trigger,
+        "batches": 0,
+        "suggested": 0,
+        "scanned": 0,
+    }
+
+
+def _finish_cycle(state: dict, outcome: str, now_utc: datetime) -> None:
+    cycle = state.get("cycle")
+    if isinstance(cycle, dict):
+        state["last_cycle"] = {
+            "id": cycle.get("id"),
+            "started_at": cycle.get("started_at"),
+            "finished_at": _iso(now_utc),
+            "trigger": cycle.get("trigger"),
+            "batches": int(cycle.get("batches") or 0),
+            "suggested": int(cycle.get("suggested") or 0),
+            "scanned": int(cycle.get("scanned") or 0),
+            "outcome": outcome,
+        }
+    state["cycle"] = None
+
+
+def _record_batch_summary(state: dict, run: dict | None, now_utc: datetime) -> None:
+    if not isinstance(run, dict):
+        return
+    state["last_run_id"] = run.get("id")
+    state["last_run_at"] = run.get("finished_at") or _iso(now_utc)
+    state["last_status"] = run.get("status") or "failed"
+    state["last_suggested"] = int(run.get("suggested") or 0)
+    state["last_scanned"] = int(run.get("scanned") or 0)
+
+
+def preview_schedule(api: SecuroApi, args: dict) -> dict:
+    raw = args.get("schedule") if isinstance(args, dict) else None
+    if isinstance(raw, dict):
+        schedule = sched.normalize_schedule(raw)
+    else:
+        schedule, _ = load_schedule(api)
+    error = sched.validate_schedule(schedule)
+    now = _utc_now()
+    runs = sched.next_runs(schedule, api.timezone, now) if error is None else []
+    return {
+        "ok": error is None,
+        "error": error,
+        "schedule": schedule,
+        "timezone": api.timezone,
+        "now": _iso(now),
+        "next_runs": runs,
+    }
+
+
+def _run_scheduled(
+    api: SecuroApi,
+    context,
+    params: dict,
+    schedule: dict,
+    state: dict,
+    now_utc: datetime,
+    today,
+) -> tuple[dict, datetime | None]:
+    """One scheduled routine call: consume due triggers, loop batches inside the window, save state."""
+    tz = sched.get_zone(api.timezone)
+    deadline = _monotonic() + ROUTINE_BUDGET_SECONDS
+    cron_text = schedule.get("cron") or ""
+    window_enabled = bool(schedule.get("window_enabled"))
+    window_start = schedule.get("window_start") or ""
+    window_end = schedule.get("window_end") or ""
+    fingerprint = sched.schedule_fingerprint(schedule)
+
+    def window_open(moment: datetime) -> bool:
+        return window_enabled and sched.window_contains(moment.astimezone(tz), window_start, window_end)
+
+    def next_trigger(after: datetime) -> tuple[datetime | None, str | None]:
+        return _next_trigger_after(schedule, tz, after)
+
+    def idle_after(after: datetime) -> tuple[datetime | None, str | None]:
+        if window_enabled and not cron_text and window_open(after):
+            recheck = after + timedelta(seconds=WINDOW_RECHECK_SECONDS)
+            if window_open(recheck):
+                return recheck, "window"
+            return sched.next_window_open(after, tz, window_start, window_end), "window"
+        return next_trigger(after)
+
+    state["timezone"] = api.timezone
+
+    if not schedule.get("enabled", True):
+        if state.get("cycle"):
+            _finish_cycle(state, "disabled", now_utc)
+        state.update({
+            "phase": "disabled", "next_run_at": None, "next_trigger_kind": None,
+            "retry_after": None, "retry_mode": None, "last_error": None,
+            "config_fingerprint": fingerprint, "cycle": None,
+        })
+        save_schedule_state(api, state)
+        return state, None
+
+    error = sched.validate_schedule(schedule)
+    if error is not None:
+        if state.get("cycle"):
+            _finish_cycle(state, "config_error", now_utc)
+        state.update({
+            "phase": "config_error", "next_run_at": None, "next_trigger_kind": None,
+            "retry_after": None, "retry_mode": None, "last_error": error,
+            "config_fingerprint": fingerprint, "cycle": None,
+        })
+        save_schedule_state(api, state)
+        return state, None
+
+    cron = sched.parse_cron(cron_text) if cron_text else None
+
+    if state.get("config_fingerprint") != fingerprint:
+        if state.get("cycle"):
+            _finish_cycle(state, "config_changed", now_utc)
+        state.update({
+            "config_fingerprint": fingerprint,
+            "activated_at": _iso(now_utc),
+            "last_slot": _iso(_baseline_slot(cron, tz, now_utc)) if cron else None,
+            "retry_after": None,
+            "retry_mode": None,
+            "consecutive_failures": 0,
+            "last_error": None,
+            "phase": "idle",
+            "next_run_at": None,
+            "next_trigger_kind": None,
+            "cycle": None,
+        })
+
+    # Cron occurrences are consumed whether they trigger work or are skipped.
+    slot_due = False
+    if cron is not None:
+        latest = cron.latest_on_or_before(now_utc, tz)
+        if latest is not None:
+            last_slot = sched.parse_iso(state.get("last_slot"))
+            if last_slot is None or latest > last_slot:
+                state["last_slot"] = _iso(latest)
+                if window_enabled and not sched.occurrence_in_window(latest, tz, window_start, window_end):
+                    state["last_skipped_at"] = _iso(latest)
+                else:
+                    slot_due = True
+
+    retry_at = sched.parse_iso(state.get("retry_after"))
+    retry_mode = state.get("retry_mode") or ("loop" if state.get("cycle") else "single")
+    in_retry = state.get("phase") == "retry" and retry_at is not None
+    cycle = state.get("cycle") if isinstance(state.get("cycle"), dict) else None
+
+    if cycle is not None and window_enabled and not window_open(now_utc):
+        _finish_cycle(state, "window_closed", now_utc)
+        cycle = None
+        if in_retry:
+            state["retry_after"] = None
+            state["retry_mode"] = None
+            state["phase"] = "idle"
+            in_retry = False
+
+    if in_retry:
+        if window_enabled and cycle is not None and not window_open(retry_at):
+            _finish_cycle(state, "window_closed", retry_at)
+            cycle = None
+            state["retry_after"] = None
+            state["retry_mode"] = None
+            state["phase"] = "idle"
+            in_retry = False
+        elif now_utc < retry_at:
+            state["phase"] = "retry"
+            state["next_run_at"] = _iso(retry_at)
+            state["next_trigger_kind"] = "retry"
+            save_schedule_state(api, state)
+            return state, retry_at
+
+    work_mode = None
+    if window_enabled:
+        if cycle is not None and window_open(now_utc):
+            if in_retry:
+                state["retry_after"] = None
+                state["retry_mode"] = None
+            work_mode = "loop"
+        elif window_open(now_utc) and (slot_due or not cron_text):
+            blocked = state.get("phase") == "config_error" and not slot_due
+            if blocked:
+                resume_at = sched.parse_iso(state.get("next_run_at"))
+                blocked = resume_at is not None and now_utc < resume_at
+            if not blocked:
+                cycle = _new_cycle(now_utc, "cron" if slot_due else "window")
+                state["cycle"] = cycle
+                state["retry_after"] = None
+                state["retry_mode"] = None
+                work_mode = "loop"
+    else:
+        if slot_due or (in_retry and retry_mode == "single"):
+            work_mode = "single"
+
+    if work_mode is None:
+        if state.get("phase") == "config_error":
+            nxt, kind = next_trigger(now_utc)
+        else:
+            state["phase"] = "idle"
+            if not in_retry:
+                state["retry_after"] = None
+            nxt, kind = idle_after(now_utc)
+        state["next_run_at"] = _iso(nxt)
+        state["next_trigger_kind"] = kind
+        save_schedule_state(api, state)
+        return state, nxt
+
+    if work_mode == "single":
+        try:
+            run, _more = analyze_batch(
+                api, context, trigger="routine", today=today, deadline=deadline, reviewed=_ReviewedCache(api)
+            )
+        except AnalyzeConfigError as exc:
+            _record_batch_summary(state, getattr(exc, "run", None), now_utc)
+            state.update({
+                "phase": "config_error", "last_error": _clean_text(str(exc), 500),
+                "retry_after": None, "retry_mode": None, "consecutive_failures": 0,
+            })
+            nxt, kind = next_trigger(now_utc)
+            state["next_run_at"] = _iso(nxt)
+            state["next_trigger_kind"] = kind
+            save_schedule_state(api, state)
+            return state, nxt
+        except AnalyzeRetryable as exc:
+            _record_batch_summary(state, getattr(exc, "run", None), now_utc)
+            failures = int(state.get("consecutive_failures") or 0) + 1
+            retry_at = now_utc + timedelta(seconds=_retry_delay(failures - 1, exc.retry_after))
+            state.update({
+                "phase": "retry", "consecutive_failures": failures,
+                "retry_after": _iso(retry_at), "retry_mode": "single",
+                "last_error": _clean_text(str(exc), 500),
+                "next_run_at": _iso(retry_at), "next_trigger_kind": "retry",
+            })
+            save_schedule_state(api, state)
+            return state, retry_at
+        except Exception as exc:
+            state["phase"] = "retry"
+            state["last_error"] = _clean_text(str(exc), 500) or "The analysis failed."
+            state["retry_after"] = None
+            state["retry_mode"] = None
+            save_schedule_state(api, state)
             raise
-        raise ValueError(message) from None
+        state.update({
+            "phase": "idle", "consecutive_failures": 0,
+            "retry_after": None, "retry_mode": None, "last_error": None,
+        })
+        _record_batch_summary(state, run, now_utc)
+        nxt, kind = next_trigger(now_utc)
+        state["next_run_at"] = _iso(nxt)
+        state["next_trigger_kind"] = kind
+        save_schedule_state(api, state)
+        return state, nxt
+
+    # Window loop: keep running batches back to back inside the window.
+    reviewed = _ReviewedCache(api)
+    while True:
+        current = _utc_now()
+        if not window_open(current):
+            _finish_cycle(state, "window_closed", current)
+            state["phase"] = "idle"
+            break
+        if _monotonic() >= deadline:
+            state["phase"] = "in_window"
+            state["next_run_at"] = _iso(current)
+            state["next_trigger_kind"] = "window"
+            save_schedule_state(api, state)
+            return state, current
+        batch_today = current.astimezone(tz).date()
+        try:
+            run, more_possible = analyze_batch(
+                api, context, trigger="routine", today=batch_today, deadline=deadline, reviewed=reviewed
+            )
+        except AnalyzeConfigError as exc:
+            _record_batch_summary(state, getattr(exc, "run", None), current)
+            _finish_cycle(state, "error", current)
+            state.update({
+                "phase": "config_error", "last_error": _clean_text(str(exc), 500),
+                "retry_after": None, "retry_mode": None, "consecutive_failures": 0,
+            })
+            nxt, kind = next_trigger(current)
+            state["next_run_at"] = _iso(nxt)
+            state["next_trigger_kind"] = kind
+            save_schedule_state(api, state)
+            return state, nxt
+        except AnalyzeRetryable as exc:
+            _record_batch_summary(state, getattr(exc, "run", None), current)
+            failures = int(state.get("consecutive_failures") or 0) + 1
+            retry_at = current + timedelta(seconds=_retry_delay(failures - 1, exc.retry_after))
+            state["consecutive_failures"] = failures
+            state["last_error"] = _clean_text(str(exc), 500)
+            if not window_open(retry_at):
+                _finish_cycle(state, "window_closed", current)
+                state.update({"phase": "idle", "retry_after": None, "retry_mode": None})
+                nxt, kind = next_trigger(current)
+                state["next_run_at"] = _iso(nxt)
+                state["next_trigger_kind"] = kind
+                save_schedule_state(api, state)
+                return state, nxt
+            state.update({
+                "phase": "retry", "retry_after": _iso(retry_at), "retry_mode": "loop",
+                "next_run_at": _iso(retry_at), "next_trigger_kind": "retry",
+            })
+            save_schedule_state(api, state)
+            return state, retry_at
+        except Exception as exc:
+            state["phase"] = "retry"
+            state["last_error"] = _clean_text(str(exc), 500) or "The analysis failed."
+            state["retry_after"] = None
+            state["retry_mode"] = None
+            save_schedule_state(api, state)
+            raise
+        if int(run.get("scanned") or 0) == 0:
+            _finish_cycle(state, "exhausted", _utc_now())
+            break
+        cycle = state.get("cycle") if isinstance(state.get("cycle"), dict) else {}
+        cycle["batches"] = int(cycle.get("batches") or 0) + 1
+        cycle["suggested"] = int(cycle.get("suggested") or 0) + int(run.get("suggested") or 0)
+        cycle["scanned"] = int(cycle.get("scanned") or 0) + int(run.get("scanned") or 0)
+        state["cycle"] = cycle
+        state["consecutive_failures"] = 0
+        state["retry_after"] = None
+        state["retry_mode"] = None
+        state["last_error"] = None
+        state["phase"] = "in_window"
+        _record_batch_summary(state, run, current)
+        save_schedule_state(api, state)
+        if not more_possible:
+            _finish_cycle(state, "exhausted", _utc_now())
+            break
+
+    after = _utc_now()
+    state["phase"] = "idle"
+    nxt, kind = idle_after(after)
+    state["next_run_at"] = _iso(nxt)
+    state["next_trigger_kind"] = kind
+    save_schedule_state(api, state)
+    return state, nxt
+
+
+def _run_manual_routine(
+    api: SecuroApi,
+    context,
+    params: dict,
+    schedule: dict,
+    state: dict,
+    now_utc: datetime,
+    today,
+) -> tuple[dict, datetime | None]:
+    """A forced routine call ("Run now"): one batch now, ignoring cron and window."""
+    try:
+        run, _more = analyze_batch(
+            api, context, trigger="routine_manual", today=today, reviewed=_ReviewedCache(api)
+        )
+    except AnalyzeConfigError as exc:
+        _record_batch_summary(state, getattr(exc, "run", None), now_utc)
+        state["last_error"] = _clean_text(str(exc), 500)
+        save_schedule_state(api, state)
+    except AnalyzeRetryable as exc:
+        _record_batch_summary(state, getattr(exc, "run", None), now_utc)
+        state["last_error"] = _clean_text(str(exc), 500)
+        save_schedule_state(api, state)
+    except Exception as exc:
+        state["last_error"] = _clean_text(str(exc), 500) or "The analysis failed."
+        save_schedule_state(api, state)
+        raise
+    else:
+        _record_batch_summary(state, run, now_utc)
+        state["last_error"] = None
+        save_schedule_state(api, state)
+    hint = sched.parse_iso(state.get("next_run_at"))
+    return state, hint
 
 
 # --- deciding a suggestion ----------------------------------------------------------
@@ -956,26 +1675,39 @@ class Plugin:
             return apply_suggestion(api, args)
         if name == "decline":
             return decline_suggestion(api, args)
+        if name == "preview_schedule":
+            return preview_schedule(api, args)
         raise ValueError("Unknown action: " + str(name))
 
     def routine(self, params, context):
-        state = dict(params.get("state") or {})
+        params = params if isinstance(params, dict) else {}
+        core_state_in = params.get("state") if isinstance(params.get("state"), dict) else {}
         if params.get("routine") != "analyze":
-            return {"state": state}
+            return {"state": dict(core_state_in)}
         api = SecuroApi(context)
+        schedule, _ = load_schedule(api)
+        stored = load_schedule_state(api)
+        now_utc = sched.parse_iso(params.get("now")) or _utc_now()
+        tz = sched.get_zone(api.timezone)
+        today = now_utc.astimezone(tz).date()
+        scheduled = params.get("scheduled", True) is not False
         try:
-            run = analyze(api, context, trigger="routine")
-        except Exception as exc:  # noqa: BLE001 - the run already holds the details
+            if scheduled:
+                result_state, hint = _run_scheduled(api, context, params, schedule, stored, now_utc, today)
+            else:
+                result_state, hint = _run_manual_routine(api, context, params, schedule, stored, now_utc, today)
+        except Exception as exc:  # noqa: BLE001 - the run/state already hold the details
             raise RuntimeError(str(exc)[:300]) from None
-        state.update(
-            {
-                "last_run_id": run.get("id"),
-                "last_run_at": run.get("finished_at") or _now_iso(),
-                "last_status": run.get("status"),
-                "last_suggested": run.get("suggested", 0),
-            }
-        )
-        return {"state": state}
+        core_state = dict(core_state_in)
+        for key in ("last_run_id", "last_run_at", "last_status", "last_suggested", "last_scanned"):
+            if key in result_state:
+                core_state[key] = result_state[key]
+        result = {"state": core_state}
+        if hint is not None:
+            iso = _iso(hint)
+            core_state["next_run_at"] = iso
+            result["next_run_at"] = iso
+        return result
 
 
 plugin = Plugin()

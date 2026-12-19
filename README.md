@@ -14,9 +14,10 @@ It is built on Securo's plugin pages, plugin store and plugin actions ([issue #2
 ## Requirements
 
 - A Securo build that includes plugin pages, the plugin store, plugin actions and the plugin AI scope (`ai:write`). Set `PLUGINS_ENABLED=true` and run the `plugins` profile (the plugin runner), as for any plugin with code.
+- For exact schedule minutes and back-to-back batches inside a processing window, a Securo build that supports `next_run_at` in routine results (ADR 0098) and checks plugin routines every minute. Older cores still run the plugin, but wake it only every 15 minutes and ignore its timing hint; the plugin still respects the cron expression and window internally, just with coarser timing.
 - Agents enabled (`AGENTS_ENABLED=true`) with at least one AI agent connected to a provider you configured in Securo. The plugin never uses its own API key or contacts any AI service directly: completions run through your chosen agent and count toward the normal agent usage.
 
-> **Version note:** `min_securo_version` is set to `0.27.0` so the plugin can be tested against a local build. Once the plugin features are in an official release, set it to that release's version. The plugin itself starts at version `0.1.0`.
+> **Version note:** `min_securo_version` is set to `0.27.0` so the plugin can be tested against a local build. Once the plugin features are in an official release, set it to that release's version (and raise it to the first release that includes ADR 0098).
 
 ## Install
 
@@ -55,7 +56,31 @@ The plugin's runtime uses only the Python standard library (`runtime.lockfile` i
   - which fields the AI may suggest
   - free-text instructions for the AI (for example naming conventions for payees)
   - how long the AI may take per analysis, in seconds (10–600), for slow providers
-- **Automatic analysis (optional):** install the plugin's *Scheduled analysis* connection (plugin page → Connections). It runs once a day on the plugin runner, using the same settings and feedback, and stores suggestions for review. It never applies changes on its own.
+  - **Automatic analysis schedule** (below)
+
+### Automatic analysis
+
+Install the plugin's optional *Scheduled analysis* connection (plugin page → Connections). It runs on the plugin runner, uses the same settings and feedback as manual analysis, and never applies changes on its own. The schedule itself lives in the plugin's **Settings** tab and is evaluated in the **workspace timezone**:
+
+- **Enabled** turns automatic analyses on or off.
+- **Cron expression** — five fields, standard cron syntax: `minute hour day-of-month month weekday`. Supports `*`, lists (`1,15`), ranges (`9-17`), steps (`*/15`, `5/20`), month names (`JAN`–`DEC`) and weekday names (`SUN`–`SAT`, with `0` and `7` both Sunday). When both day-of-month and weekday are restricted, a day matches if either matches. Macros (`@daily`), `L`/`W`/`#` and 6-field expressions are rejected. Examples: `0 2 * * *` every day at 02:00, `30 8 * * 1-5` at 08:30 on weekdays. Leave it empty to rely on the processing window alone.
+- **Processing window** (optional) — a start and end time (`HH:MM`). Start is included, end is excluded. If the end is earlier than the start, the window runs overnight (for example `22:00` to `06:00`). Start and end must differ.
+
+How cron and the window interact:
+
+| Cron | Window | Behavior |
+| --- | --- | --- |
+| set | off | Each cron time runs **one** analysis batch. |
+| set | set | A cron time **inside** the window starts a cycle that runs batch after batch, back to back, until no eligible transactions are left or the window closes. Cron times outside the window are skipped (not deferred). Cron times during an active cycle are coalesced. |
+| empty | set | While the window is open the plugin keeps analyzing batches until nothing is eligible; if new transactions arrive later in the same window, the 15-minute heartbeat picks them up. Outside the window nothing runs. |
+
+A routine call has a time budget of about 8 minutes. If the window is still open and eligible transactions remain when the budget ends, the plugin saves its progress and asks Securo to wake it on the next minute. Saving a schedule takes effect from that moment: past occurrences are never replayed, and disabling it stops an active cycle.
+
+Manual analysis (the **Analyze transactions** button and Securo's **Run now** on the routine) always runs immediately, ignores cron and the window, and processes one batch. It does not consume a cron slot.
+
+Progress is tracked so loops never spin on the same transactions: after a successful AI answer, every transaction/field pair in the batch that produced no suggestion is recorded as *reviewed* under the current values and review settings. Repeated batches and calls skip those pairs. Changing the transaction (for example its description or category), editing the AI instructions, the allowed fields, the minimum confidence or the chosen agent makes the affected pairs eligible again. Failed AI calls (rate limits, timeouts, malformed answers) mark nothing and are retried with a backoff (60 s, 5 min, 15 min, then every 30 min) while the window is open; a missing AI agent pauses the schedule until its next trigger.
+
+The Settings tab also shows a live preview of the next three runs in the workspace timezone (validated by the read-only `preview_schedule` action), the current scheduler status, the last window cycle summary and any error.
 
 ## Permissions and privacy
 
@@ -75,10 +100,13 @@ The plugin declares **no external hosts** in `network`: its code only talks to y
 All data lives in Securo's per-workspace plugin store for this plugin (not in the plugin runner and not on any external server):
 
 - `settings / config` — your options and AI instructions
+- `settings / schedule` — when automatic analysis runs: `enabled`, `cron`, `window_enabled`, `window_start`, `window_end`
+- `schedule / state` — runtime state written by the routine and shown read-only in the Settings tab: phase (`disabled`, `idle`, `in_window`, `retry`, `config_error`), next run, active cycle and last cycle summary, last error, timezone
 - `suggestions / sug_…` — one document per suggestion: transaction snapshot, current and proposed values, confidence, reason, status (`pending`, `accepted`, `declined`), your feedback and timestamps
 - `runs / run_…` — one document per analysis run (scanned/suggested counts, agent name, status, error)
+- `reviewed / YYYY-MM:<transaction_id>` — which fields of a transaction the AI already looked at under the current values and review settings without suggesting a change (hashed signatures, so loops and repeated runs do not ask again)
 
-Old decided suggestions are pruned automatically once the collection grows large. Removing the plugin deletes its stored records unless you tick **Keep the plugin's saved data** in the removal dialog (kept records are found again if you reinstall it). Workspace backups include the plugin's records.
+Old decided suggestions are pruned automatically once the collection grows large, the newest 200 run documents are kept, and reviewed-progress records older than the look-back window are dropped. Removing the plugin deletes its stored records unless you tick **Keep the plugin's saved data** in the removal dialog (kept records are found again if you reinstall it). Workspace backups include the plugin's records.
 
 ## Development
 
@@ -91,10 +119,13 @@ node ui/build.mjs
 python3 -m unittest discover -s tests -v
 ```
 
-- `suggestions/plugin.py` — the runner entrypoint (`action` and `routine` methods) and the analysis/decision logic
+- `suggestions/plugin.py` — the runner entrypoint (`action` and `routine` methods), analysis/decision logic, reviewed-progress tracking and the scheduler
+- `suggestions/schedule.py` — cron parser, processing windows (including overnight and DST handling), schedule validation and preview
 - `ui/src/app.js`, `ui/src/styles.css` — the page (vanilla JS/CSS, themed with the host's CSS variables, English and German)
 - `ui/vendor/securo-plugin-sdk.js` — the bridge client, copied from Securo's `packages/plugin-sdk`
 - `tests/test_plugin.py` — unit tests with an in-memory fake Securo API
+- `tests/test_schedule.py` — cron, window and schedule-document tests
+- `tests/test_scheduler.py` — runtime tests for looping, retries, overnights, budget continuation and reviewed progress
 
 ## License
 

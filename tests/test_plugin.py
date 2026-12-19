@@ -11,6 +11,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -63,7 +64,7 @@ TRANSACTIONS = [
 
 
 class FakeApi:
-    def __init__(self, *, transactions=None, groups=None, payees=None, ai_replies=None, ai_error=None):
+    def __init__(self, *, transactions=None, groups=None, payees=None, ai_replies=None, ai_error=None, timezone="UTC"):
         self.records = {}
         self.calls = []
         self.transactions = copy.deepcopy(transactions if transactions is not None else TRANSACTIONS)
@@ -71,7 +72,9 @@ class FakeApi:
         self.payees = copy.deepcopy(payees if payees is not None else PAYEES)
         self.ai_replies = list(ai_replies or [])
         self.ai_error = ai_error
+        self.timezone = timezone
         self.sequence = 0
+        self.on_ai = None
 
     def _next(self, prefix):
         self.sequence += 1
@@ -87,12 +90,18 @@ class FakeApi:
             items = self.transactions
             if (params or {}).get("uncategorized") == "true":
                 items = [t for t in items if not t.get("category_id")]
-            return {"items": copy.deepcopy(items), "total": len(items)}
+            total = len(items)
+            page = int((params or {}).get("page") or 1)
+            limit = int((params or {}).get("limit") or 100)
+            chunk = items[(page - 1) * limit: page * limit]
+            return {"items": copy.deepcopy(chunk), "total": total, "page": page, "limit": limit}
         if method == "GET" and path == "/api/category-groups":
             return copy.deepcopy(self.groups)
         if method == "GET" and path == "/api/payees":
             return copy.deepcopy(self.payees)
         if method == "POST" and path == "/api/plugin-ai/complete":
+            if self.on_ai is not None:
+                self.on_ai()
             if self.ai_error is not None:
                 raise self.ai_error
             text = self.ai_replies.pop(0) if self.ai_replies else ""
@@ -135,7 +144,7 @@ class FakeApi:
         raise AssertionError(f"Unexpected call: {method} {path}")
 
     def _store(self, method, path, params, body):
-        parts = path[len("/plugin-store/"):].split("/")
+        parts = [unquote(part) for part in path[len("/plugin-store/"):].split("/")]
         collection = parts[0]
         key = parts[1] if len(parts) > 1 else None
         if key is None:
@@ -152,8 +161,12 @@ class FakeApi:
         if method == "PUT":
             existing = self.records.get(ident)
             expected = (body or {}).get("expected_version")
-            if expected is not None and (existing is None or existing["version"] != expected):
-                raise mod.ApiError(409, "the record changed since it was read")
+            if expected is not None:
+                if existing is None:
+                    if expected not in (None, 0):
+                        raise mod.ApiError(409, "the record changed since it was read")
+                elif existing["version"] != expected:
+                    raise mod.ApiError(409, "the record changed since it was read")
             version = existing["version"] + 1 if existing else 1
             record = {
                 "collection": collection, "key": key, "data": copy.deepcopy(body["data"]), "version": version,
@@ -200,6 +213,17 @@ def ai_json(suggestions):
     return json.dumps({"suggestions": suggestions})
 
 
+def seed_schedule(api, data, key="schedule"):
+    api.records[("settings", key)] = {
+        "collection": "settings", "key": key, "version": 1, "data": data,
+        "created_at": "x", "updated_at": "x",
+    }
+
+
+def reset_schedule_state(api):
+    api.records.pop(("schedule", "state"), None)
+
+
 class PluginTestCase(unittest.TestCase):
     def setUp(self):
         self.api = FakeApi()
@@ -225,8 +249,9 @@ class ManifestAndPiecesTests(unittest.TestCase):
         self.assertTrue((ROOT / page["entry"]).is_file())
         self.assertTrue((ROOT / page["style"]).is_file())
         action_keys = [a["key"] for a in contributes["actions"]]
-        self.assertEqual(action_keys, ["analyze", "apply", "decline"])
-        self.assertTrue(all(a["writes"] for a in contributes["actions"]))
+        self.assertEqual(action_keys, ["analyze", "apply", "decline", "preview_schedule"])
+        writes = {a["key"]: a["writes"] for a in contributes["actions"]}
+        self.assertEqual(writes, {"analyze": True, "apply": True, "decline": True, "preview_schedule": False})
         scopes = {s["scope"] for s in manifest["api_scopes"]}
         self.assertEqual(
             scopes,
@@ -236,7 +261,7 @@ class ManifestAndPiecesTests(unittest.TestCase):
             },
         )
         routine = contributes["integrations"][0]["routines"][0]
-        self.assertEqual((routine["key"], routine["every_minutes"]), ("analyze", 1440))
+        self.assertEqual((routine["key"], routine["every_minutes"], routine["timeout_seconds"]), ("analyze", 15, 570))
 
     def test_parse_ai_json_handles_fences_and_surrounding_prose(self):
         self.assertEqual(mod._parse_ai_json('```json\n{"suggestions": []}\n```'), {"suggestions": []})
@@ -354,14 +379,17 @@ class AnalyzeTests(PluginTestCase):
     def test_ai_timeout_setting_reaches_the_completion_request(self):
         self.api.ai_replies = [ai_json([])]
 
-        def settings_with(value):
-            return {"collection": "settings", "key": "config", "version": 1, "data": {"ai_timeout_seconds": value}}
+        def settings_with(value, tag):
+            return {
+                "collection": "settings", "key": "config", "version": 1,
+                "data": {"ai_timeout_seconds": value, "guidance": tag},
+            }
 
         def completion_call():
             calls = [c for c in self.api.calls if c["path"] == "/api/plugin-ai/complete"]
             return calls[-1]
 
-        self.api.records[("settings", "config")] = settings_with(120)
+        self.api.records[("settings", "config")] = settings_with(120, "one")
         run = self.analyze()
         self.assertEqual(run["status"], "done")
         call = completion_call()
@@ -369,13 +397,14 @@ class AnalyzeTests(PluginTestCase):
         # The plugin waits a little longer than the time it asks the AI for.
         self.assertEqual(call["timeout"], 130)
 
+        # Changed guidance makes the transactions eligible for review again.
         self.api.ai_replies = [ai_json([])]
-        self.api.records[("settings", "config")] = settings_with(5000)
+        self.api.records[("settings", "config")] = settings_with(5000, "two")
         self.assertEqual(self.analyze()["status"], "done")
         self.assertEqual(completion_call()["body"]["timeout_seconds"], 600)
 
         self.api.ai_replies = [ai_json([])]
-        self.api.records[("settings", "config")] = settings_with("nonsense")
+        self.api.records[("settings", "config")] = settings_with("nonsense", "three")
         self.assertEqual(self.analyze()["status"], "done")
         self.assertEqual(completion_call()["body"]["timeout_seconds"], 45)
 
@@ -465,18 +494,43 @@ class AnalyzeTests(PluginTestCase):
         result = plugin.action({"name": "analyze", "args": {}}, context())
         self.assertTrue(result["ok"])
         self.assertEqual(result["run"]["status"], "done")
-        state = plugin.routine({"routine": "analyze", "state": {"runs": 1}}, context())["state"]
+        seed_schedule(self.api, {"enabled": True, "cron": "* * * * *"})
+        out = plugin.routine(
+            {"routine": "analyze", "state": {"runs": 1}, "scheduled": True, "now": "2026-12-19T12:00:05Z"},
+            context(),
+        )
+        state = out["state"]
         self.assertEqual(state["runs"], 1)
         self.assertEqual(state["last_status"], "done")
+        self.assertEqual(out["next_run_at"], "2026-12-19T12:01:00Z")
         with self.assertRaises(ValueError):
             plugin.action({"name": "unknown"}, context())
 
-    def test_routine_failure_raises_for_the_schedule_but_keeps_the_run(self):
+    def test_routine_ai_failure_is_retried_and_unexpected_failures_raise(self):
         plugin = mod.Plugin()
+        seed_schedule(self.api, {"enabled": True, "cron": "* * * * *"})
         self.api.ai_replies = ["bad answer"]
-        with self.assertRaises(RuntimeError):
-            plugin.routine({"routine": "analyze", "state": {}}, context())
+        params = {"routine": "analyze", "state": {}, "scheduled": True, "now": "2026-12-19T12:00:05Z"}
+        out = plugin.routine(params, context())
+        self.assertEqual(out["state"]["last_status"], "failed")
+        self.assertEqual(out["next_run_at"], "2026-12-19T12:01:05Z")
         self.assertEqual(self.api.docs("runs")[0]["status"], "failed")
+
+        # An unexpected failure (not an AI answer problem) goes back to Securo's backoff.
+        reset_schedule_state(self.api)
+        def broken(api):
+            raise RuntimeError("settings unavailable")
+        original = mod.load_settings
+        mod.load_settings = broken
+        try:
+            with self.assertRaises(RuntimeError):
+                plugin.routine(
+                    {"routine": "analyze", "state": {}, "scheduled": True, "now": "2026-12-19T12:01:10Z"},
+                    context(),
+                )
+        finally:
+            mod.load_settings = original
+        self.assertEqual(self.api.docs("runs")[-1]["status"], "failed")
 
 
 class DecideTests(PluginTestCase):

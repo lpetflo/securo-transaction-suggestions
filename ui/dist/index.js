@@ -278,8 +278,38 @@
       saving: 'Saving…',
       settingsSaved: 'Settings saved',
       settingsConflict: 'The settings changed in another window. Reloaded the latest values — please try again.',
-      scheduleTitle: 'Run it automatically',
-      scheduleBody: 'Add the optional “Scheduled analysis” connection to this plugin to let it review new transactions once a day. You can always analyze on demand with the button above.',
+      scheduleTitle: 'Automatic analysis',
+      scheduleBody: 'Choose when the optional “Scheduled analysis” connection reviews new transactions. Manual analysis from the button above always works.',
+      scheduleEnabled: 'Run automatic analyses',
+      scheduleCron: 'Cron expression',
+      scheduleCronHint: 'Five fields: minute hour day month weekday. Examples: “0 2 * * *” every day at 02:00, “*/30 9-17 * * 1-5” every 30 minutes on weekdays.',
+      scheduleNextRuns: 'Next runs ({tz}):',
+      scheduleNoNextRuns: 'No next run in the workspace timezone ({tz}).',
+      schedulePreviewLoading: 'Checking the schedule…',
+      scheduleWindowToggle: 'Only run inside a processing window',
+      scheduleWindowStart: 'Window start',
+      scheduleWindowEnd: 'Window end',
+      scheduleWindowHint: 'Start is included, end is excluded. If the end is earlier than the start, the window runs overnight (for example 22:00 to 06:00).',
+      scheduleLoopHint: 'Without a window, each cron time starts one analysis batch. With a window, a cron time inside it starts a loop that keeps analyzing batch after batch until no eligible transactions are left or the window closes. If the cron field is empty, the plugin analyzes whenever the window is open.',
+      scheduleSave: 'Save schedule',
+      scheduleSaved: 'Schedule saved',
+      scheduleConflict: 'The schedule changed in another window. Reloaded the latest values — please try again.',
+      scheduleInvalidCron: 'That cron expression is not valid. Use five fields, for example “0 2 * * *”.',
+      scheduleInvalidWindow: 'Enter a start and an end time (HH:MM) that are different.',
+      scheduleNeedsTrigger: 'Set a cron expression, a processing window, or both.',
+      scheduleErrorGeneric: 'The schedule is not valid.',
+      scheduleStatusTitle: 'Status',
+      scheduleNoStatus: 'No automatic run has been scheduled yet.',
+      scheduleStatusDisabled: 'Automatic analysis is turned off.',
+      scheduleStatusWaiting: 'Waiting for the next run at {when}.',
+      scheduleStatusInWindow: 'Processing inside the current window; batches continue on the next round.',
+      scheduleStatusRetry: 'Paused until {when} after an error: {error}',
+      scheduleStatusError: 'Paused until the next trigger: {error}',
+      scheduleStatusIdle: 'Idle.',
+      scheduleNextRun: 'Next run: {when}',
+      scheduleTimezone: 'Workspace timezone: {tz}',
+      scheduleLastCycle: 'Last window cycle ({when}): {batches} batches, {scanned} transactions checked, {suggested} suggestions',
+      scheduleConnectionNote: 'Automatic runs need the optional “Scheduled analysis” connection. Add it under Connections; the plugin then follows the schedule above in your workspace timezone.',
       openConnections: 'Open connections',
       loadFailed: 'The page could not load its data: {error}',
       retry: 'Retry',
@@ -359,8 +389,38 @@
       saving: 'Speichere…',
       settingsSaved: 'Einstellungen gespeichert',
       settingsConflict: 'Die Einstellungen wurden in einem anderen Fenster geändert. Die neuesten Werte wurden geladen – bitte versuche es erneut.',
-      scheduleTitle: 'Automatisch laufen lassen',
-      scheduleBody: 'Füge die optionale Verbindung „Geplante Analyse“ zu diesem Plugin hinzu, damit neue Transaktionen einmal täglich geprüft werden. Eine Analyse auf Knopfdruck oben geht jederzeit.',
+      scheduleTitle: 'Automatische Analyse',
+      scheduleBody: 'Lege fest, wann die optionale Verbindung „Geplante Analyse“ neue Transaktionen prüft. Eine manuelle Analyse über den Button oben funktioniert jederzeit.',
+      scheduleEnabled: 'Automatische Analysen ausführen',
+      scheduleCron: 'Cron-Ausdruck',
+      scheduleCronHint: 'Fünf Felder: Minute Stunde Tag Monat Wochentag. Beispiele: „0 2 * * *“ täglich um 02:00, „*/30 9-17 * * 1-5“ alle 30 Minuten an Werktagen.',
+      scheduleNextRuns: 'Nächste Läufe ({tz}):',
+      scheduleNoNextRuns: 'Kein nächster Lauf in der Workspace-Zeitzone ({tz}).',
+      schedulePreviewLoading: 'Zeitplan wird geprüft…',
+      scheduleWindowToggle: 'Nur in einem Zeitfenster laufen',
+      scheduleWindowStart: 'Fensterbeginn',
+      scheduleWindowEnd: 'Fensterende',
+      scheduleWindowHint: 'Der Beginn zählt dazu, das Ende nicht. Liegt das Ende vor dem Beginn, läuft das Fenster über Nacht (zum Beispiel 22:00 bis 06:00).',
+      scheduleLoopHint: 'Ohne Zeitfenster startet jede Cron-Zeit einen Analyse-Stapel. Mit Zeitfenster startet eine Cron-Zeit darin eine Schleife, die Stapel für Stapel prüft, bis keine offenen Transaktionen mehr da sind oder das Fenster endet. Ist das Cron-Feld leer, prüft das Plugin, solange das Fenster offen ist.',
+      scheduleSave: 'Zeitplan speichern',
+      scheduleSaved: 'Zeitplan gespeichert',
+      scheduleConflict: 'Der Zeitplan wurde in einem anderen Fenster geändert. Die neuesten Werte wurden geladen – bitte versuche es erneut.',
+      scheduleInvalidCron: 'Der Cron-Ausdruck ist ungültig. Nutze fünf Felder, zum Beispiel „0 2 * * *“.',
+      scheduleInvalidWindow: 'Gib Beginn und Ende (HH:MM) an; sie müssen sich unterscheiden.',
+      scheduleNeedsTrigger: 'Lege einen Cron-Ausdruck, ein Zeitfenster oder beides fest.',
+      scheduleErrorGeneric: 'Der Zeitplan ist ungültig.',
+      scheduleStatusTitle: 'Status',
+      scheduleNoStatus: 'Es wurde noch kein automatischer Lauf geplant.',
+      scheduleStatusDisabled: 'Automatische Analysen sind ausgeschaltet.',
+      scheduleStatusWaiting: 'Wartet auf den nächsten Lauf um {when}.',
+      scheduleStatusInWindow: 'Verarbeitet im aktuellen Zeitfenster; die Stapel laufen in der nächsten Runde weiter.',
+      scheduleStatusRetry: 'Pausiert bis {when} nach einem Fehler: {error}',
+      scheduleStatusError: 'Pausiert bis zum nächsten Auslöser: {error}',
+      scheduleStatusIdle: 'Bereit.',
+      scheduleNextRun: 'Nächster Lauf: {when}',
+      scheduleTimezone: 'Workspace-Zeitzone: {tz}',
+      scheduleLastCycle: 'Letzter Fensterlauf ({when}): {batches} Stapel, {scanned} Transaktionen geprüft, {suggested} Vorschläge',
+      scheduleConnectionNote: 'Automatische Läufe brauchen die optionale Verbindung „Geplante Analyse“. Füge sie unter „Verbindungen“ hinzu; das Plugin folgt dann dem Zeitplan oben in deiner Workspace-Zeitzone.',
       openConnections: 'Verbindungen öffnen',
       loadFailed: 'Die Seite konnte ihre Daten nicht laden: {error}',
       retry: 'Erneut versuchen',
@@ -389,7 +449,15 @@
     edits: {},
     analyzeError: null,
     draft: null,
+    schedule: null,
+    scheduleVersion: null,
+    scheduleDraft: null,
+    scheduleState: null,
+    schedulePreview: null,
   }
+
+  var previewTimer = null
+  var previewSeq = 0
 
   function lang() {
     var code = (state.context && state.context.lang) || 'en'
@@ -516,6 +584,22 @@
     return Object.assign({}, settings, { fields: (settings.fields || []).slice() })
   }
 
+  function normalizeSchedule(raw) {
+    raw = raw && typeof raw === 'object' ? raw : {}
+    var has = Object.prototype.hasOwnProperty
+    return {
+      enabled: raw.enabled !== false,
+      cron: typeof raw.cron === 'string' ? raw.cron.trim().slice(0, 120) : '0 2 * * *',
+      window_enabled: raw.window_enabled === true,
+      window_start: has.call(raw, 'window_start') && typeof raw.window_start === 'string' ? raw.window_start.trim() : '22:00',
+      window_end: has.call(raw, 'window_end') && typeof raw.window_end === 'string' ? raw.window_end.trim() : '06:00',
+    }
+  }
+
+  function cloneSchedule(schedule) {
+    return Object.assign({}, schedule)
+  }
+
   // --- context from the host -------------------------------------------------
 
   function applyContext(ctx) {
@@ -530,6 +614,7 @@
       if (tokens[name]) root.style.setProperty(name, tokens[name])
     })
     if (!state.draft && state.settings) state.draft = cloneSettings(state.settings)
+    if (!state.scheduleDraft && state.schedule) state.scheduleDraft = cloneSchedule(state.schedule)
     render()
   }
 
@@ -587,6 +672,8 @@
           state.agentsError = err && err.message ? err.message : String(err)
           return null
         }),
+        bridge.store.get('settings', 'schedule').catch(function () { return null }),
+        bridge.store.get('schedule', 'state').catch(function () { return null }),
       ])
       var settingsRecord = results[0]
       state.settings = normalizeSettings(settingsRecord && settingsRecord.data)
@@ -605,8 +692,15 @@
         .map(function (p) { return { id: p.id, name: p.name } })
         .sort(function (a, b) { return a.name.localeCompare(b.name) })
       state.agentInfo = results[5]
+      var scheduleRecord = results[6]
+      state.schedule = normalizeSchedule(scheduleRecord && scheduleRecord.data)
+      state.scheduleVersion = scheduleRecord ? scheduleRecord.version : null
+      state.scheduleDraft = cloneSchedule(state.schedule)
+      state.scheduleState = results[7] && results[7].data ? results[7].data : null
+      state.schedulePreview = null
       state.loading = false
       render()
+      refreshSchedulePreview()
     } catch (err) {
       state.loading = false
       state.loadError = err && err.message ? err.message : String(err)
@@ -760,6 +854,180 @@
           state.settings = normalizeSettings(record.data)
           state.settingsVersion = record.version
           state.draft = cloneSettings(state.settings)
+        }
+      } catch (ignored) { /* keep what the person typed */ }
+    } finally {
+      state.busy = null
+      render()
+    }
+  }
+
+  function scheduleErrorLabel(code) {
+    if (code === 'invalid_cron') return t('scheduleInvalidCron')
+    if (code === 'invalid_window') return t('scheduleInvalidWindow')
+    if (code === 'needs_trigger') return t('scheduleNeedsTrigger')
+    return code || t('scheduleErrorGeneric')
+  }
+
+  function scheduleTimezone() {
+    return (state.scheduleState && state.scheduleState.timezone) ||
+      (state.schedulePreview && state.schedulePreview.timezone) || null
+  }
+
+  function formatInTimeZone(iso, tz) {
+    if (!iso) return ''
+    try {
+      var date = new Date(iso)
+      if (isNaN(date.getTime())) return String(iso)
+      if (!tz) return formatDateTime(iso)
+      var loc = lang() === 'de' ? 'de-DE' : 'en-US'
+      return new Intl.DateTimeFormat(loc, { dateStyle: 'medium', timeStyle: 'short', timeZone: tz }).format(date)
+    } catch (err) {
+      return formatDateTime(iso)
+    }
+  }
+
+  function schedulePreviewNodes() {
+    var preview = state.schedulePreview
+    if (!preview) return [el('span', { class: 'field-hint', text: t('schedulePreviewLoading') })]
+    var tz = preview.timezone || scheduleTimezone() || 'UTC'
+    if (!preview.ok) {
+      return [el('span', { class: 'field-hint schedule-error', text: scheduleErrorLabel(preview.error) })]
+    }
+    var runs = preview.next_runs || []
+    if (!runs.length) {
+      return [el('span', { class: 'field-hint', text: t('scheduleNoNextRuns', { tz: tz }) })]
+    }
+    var labels = runs.map(function (run) { return run.local || formatInTimeZone(run.at, tz) })
+    return [
+      el('span', { class: 'field-hint', text: t('scheduleNextRuns', { tz: tz }) }),
+      el('span', { class: 'schedule-runs', text: labels.join(' · ') }),
+    ]
+  }
+
+  function updateSchedulePreviewDom() {
+    var node = document.getElementById('schedule-preview')
+    if (!node) return
+    node.textContent = ''
+    append(node, schedulePreviewNodes())
+  }
+
+  function refreshSchedulePreview() {
+    if (!state.scheduleDraft) return
+    var draft = normalizeSchedule(state.scheduleDraft)
+    var seq = ++previewSeq
+    bridge.action.call('preview_schedule', { schedule: draft }).then(function (result) {
+      if (seq !== previewSeq) return
+      state.schedulePreview = result || null
+      updateSchedulePreviewDom()
+    }).catch(function (err) {
+      if (seq !== previewSeq) return
+      state.schedulePreview = { ok: false, error: err && err.message ? err.message : String(err), next_runs: [] }
+      updateSchedulePreviewDom()
+    })
+  }
+
+  function scheduleDraftChanged() {
+    if (previewTimer) clearTimeout(previewTimer)
+    previewTimer = setTimeout(refreshSchedulePreview, 300)
+  }
+
+  function scheduleStatusText(current) {
+    var phase = current.phase
+    var tz = current.timezone || scheduleTimezone()
+    if (phase === 'disabled') return t('scheduleStatusDisabled')
+    if (phase === 'config_error') return t('scheduleStatusError', { error: scheduleErrorLabel(current.last_error) })
+    if (phase === 'retry') {
+      return t('scheduleStatusRetry', {
+        when: formatInTimeZone(current.retry_after || current.next_run_at, tz),
+        error: current.last_error || '',
+      })
+    }
+    if (phase === 'in_window') return t('scheduleStatusInWindow')
+    if (current.next_run_at) return t('scheduleStatusWaiting', { when: formatInTimeZone(current.next_run_at, tz) })
+    return t('scheduleStatusIdle')
+  }
+
+  function scheduleStatusNodes() {
+    var current = state.scheduleState
+    var nodes = [el('span', { class: 'field-label', text: t('scheduleStatusTitle') })]
+    if (!current || !current.phase) {
+      nodes.push(el('p', { class: 'section-note', text: t('scheduleNoStatus') }))
+      return nodes
+    }
+    var tz = current.timezone || scheduleTimezone()
+    nodes.push(el('p', { class: 'section-note', text: scheduleStatusText(current) }))
+    if ((current.phase === 'idle' || current.phase === 'in_window') && current.next_run_at) {
+      nodes.push(el('p', { class: 'section-note', text: t('scheduleNextRun', { when: formatInTimeZone(current.next_run_at, tz) }) }))
+    }
+    if (current.timezone) {
+      nodes.push(el('p', { class: 'field-hint', text: t('scheduleTimezone', { tz: current.timezone }) }))
+    }
+    var last = current.last_cycle
+    if (last && last.finished_at) {
+      nodes.push(el('p', {
+        class: 'field-hint',
+        text: t('scheduleLastCycle', {
+          when: formatInTimeZone(last.finished_at, tz),
+          batches: last.batches || 0,
+          scanned: last.scanned || 0,
+          suggested: last.suggested || 0,
+        }),
+      }))
+    }
+    return nodes
+  }
+
+  function updateScheduleStatusDom() {
+    var node = document.getElementById('schedule-status')
+    if (!node) return
+    node.textContent = ''
+    append(node, scheduleStatusNodes())
+  }
+
+  async function refreshScheduleState() {
+    try {
+      var record = await bridge.store.get('schedule', 'state')
+      state.scheduleState = record && record.data ? record.data : null
+    } catch (ignored) { /* no state yet */ }
+    updateScheduleStatusDom()
+  }
+
+  async function saveSchedule() {
+    if (state.busy || !canWrite()) return
+    state.busy = 'schedule'
+    render()
+    var draft = normalizeSchedule(state.scheduleDraft)
+    try {
+      var preview = await bridge.action.call('preview_schedule', { schedule: draft })
+      state.schedulePreview = preview || null
+      if (!preview || !preview.ok) {
+        bridge.toast(scheduleErrorLabel(preview && preview.error), 'error')
+        return
+      }
+      var options = state.scheduleVersion !== null && state.scheduleVersion !== undefined
+        ? { expectedVersion: state.scheduleVersion }
+        : undefined
+      var saved = await bridge.store.put('settings', 'schedule', draft, options)
+      state.schedule = draft
+      state.scheduleVersion = saved && saved.version !== undefined ? saved.version : state.scheduleVersion
+      state.scheduleDraft = cloneSchedule(draft)
+      bridge.toast(t('scheduleSaved'), 'success')
+      try {
+        var record = await bridge.store.get('schedule', 'state')
+        state.scheduleState = record && record.data ? record.data : null
+      } catch (ignored) { /* the next routine call writes it */ }
+    } catch (err) {
+      var message = err && err.message ? err.message : String(err)
+      bridge.toast(/version/i.test(message) ? t('scheduleConflict') : message, 'error')
+      try {
+        var latest = await bridge.store.get('settings', 'schedule')
+        if (latest) {
+          state.schedule = normalizeSchedule(latest.data)
+          state.scheduleVersion = latest.version
+          state.scheduleDraft = cloneSchedule(state.schedule)
+          state.schedulePreview = null
+          refreshSchedulePreview()
         }
       } catch (ignored) { /* keep what the person typed */ }
     } finally {
@@ -1131,15 +1399,88 @@
       }, busy ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : null, busy ? t('saving') : t('saveSettings')) : null
     ))
 
+    var schedDraft = state.scheduleDraft || normalizeSchedule(state.schedule)
+    state.scheduleDraft = schedDraft
+    var scheduleDisabled = !editable || !!state.busy
+    var scheduleBusy = state.busy === 'schedule'
+
+    var enabledBox = el('input', { type: 'checkbox', class: 'checkbox', id: 'schedule-enabled', disabled: scheduleDisabled })
+    enabledBox.checked = !!schedDraft.enabled
+    enabledBox.addEventListener('change', function () {
+      schedDraft.enabled = enabledBox.checked
+      scheduleDraftChanged()
+    })
+
+    var cronInput = el('input', {
+      class: 'input input-mono', id: 'schedule-cron', type: 'text', maxlength: '120',
+      placeholder: '0 2 * * *', autocomplete: 'off', spellcheck: 'false', disabled: scheduleDisabled,
+    })
+    cronInput.value = schedDraft.cron || ''
+    cronInput.addEventListener('input', function () {
+      schedDraft.cron = cronInput.value
+      scheduleDraftChanged()
+    })
+
+    var windowBox = el('input', { type: 'checkbox', class: 'checkbox', id: 'schedule-window-enabled', disabled: scheduleDisabled })
+    windowBox.checked = !!schedDraft.window_enabled
+    windowBox.addEventListener('change', function () {
+      schedDraft.window_enabled = windowBox.checked
+      scheduleDraftChanged()
+      render()
+    })
+
+    var windowDisabled = scheduleDisabled || !schedDraft.window_enabled
+    var windowStartInput = el('input', {
+      class: 'input', id: 'schedule-window-start', type: 'time', disabled: windowDisabled,
+    })
+    windowStartInput.value = schedDraft.window_start || ''
+    windowStartInput.addEventListener('input', function () {
+      schedDraft.window_start = windowStartInput.value
+      scheduleDraftChanged()
+    })
+    var windowEndInput = el('input', {
+      class: 'input', id: 'schedule-window-end', type: 'time', disabled: windowDisabled,
+    })
+    windowEndInput.value = schedDraft.window_end || ''
+    windowEndInput.addEventListener('input', function () {
+      schedDraft.window_end = windowEndInput.value
+      scheduleDraftChanged()
+    })
+
     var schedule = el('section', { class: 'card settings-card' },
       el('h3', { text: t('scheduleTitle') }),
       el('p', { class: 'section-note', text: t('scheduleBody') }),
+      el('label', { class: 'checkbox-row', for: 'schedule-enabled' }, enabledBox, el('span', { text: t('scheduleEnabled') })),
+      el('div', { class: 'field-row' },
+        el('label', { class: 'field-label', for: 'schedule-cron', text: t('scheduleCron') }),
+        cronInput,
+        el('span', { class: 'field-hint', text: t('scheduleCronHint') }),
+        el('div', { class: 'schedule-preview', id: 'schedule-preview' }, schedulePreviewNodes())
+      ),
+      el('label', { class: 'checkbox-row', for: 'schedule-window-enabled' }, windowBox, el('span', { text: t('scheduleWindowToggle') })),
+      el('div', { class: 'time-row' },
+        el('div', { class: 'field-row' },
+          el('label', { class: 'field-label', for: 'schedule-window-start', text: t('scheduleWindowStart') }),
+          windowStartInput
+        ),
+        el('div', { class: 'field-row' },
+          el('label', { class: 'field-label', for: 'schedule-window-end', text: t('scheduleWindowEnd') }),
+          windowEndInput
+        )
+      ),
+      el('span', { class: 'field-hint', text: t('scheduleWindowHint') }),
+      el('p', { class: 'section-note', text: t('scheduleLoopHint') }),
+      el('div', { class: 'schedule-status-box', id: 'schedule-status' }, scheduleStatusNodes()),
       el('div', { class: 'actions-row' },
+        editable ? el('button', {
+          class: 'btn btn-primary', type: 'button', disabled: scheduleDisabled, onclick: saveSchedule,
+        }, scheduleBusy ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : null, scheduleBusy ? t('saving') : t('scheduleSave')) : null,
         el('button', {
           class: 'btn btn-sm', type: 'button',
           onclick: function () { bridge.navigate('/plugins/' + pluginId() + '?tab=connections') },
         }, t('openConnections'))
-      )
+      ),
+      el('p', { class: 'field-hint', text: t('scheduleConnectionNote') })
     )
 
     return el('div', { class: 'stack' }, card, schedule)
@@ -1221,7 +1562,14 @@
     tabDefs.forEach(function (def) {
       var button = el('button', {
         class: 'tab', type: 'button', role: 'tab', 'aria-selected': state.tab === def[0] ? 'true' : 'false',
-        onclick: function () { state.tab = def[0]; render() },
+        onclick: function () {
+          state.tab = def[0]
+          if (def[0] === 'settings') {
+            refreshScheduleState()
+            refreshSchedulePreview()
+          }
+          render()
+        },
       }, def[1], def[2] !== null ? el('span', { class: 'count-pill', text: String(def[2]) }) : null)
       tabs.appendChild(button)
     })
@@ -1230,6 +1578,12 @@
     var body = state.tab === 'pending' ? pendingTab() : state.tab === 'history' ? historyTab() : settingsTab()
     app.appendChild(body)
   }
+
+  setInterval(function () {
+    if (state.tab === 'settings' && state.context && document.visibilityState !== 'hidden') {
+      refreshScheduleState()
+    }
+  }, 30000)
 
   render()
 })()

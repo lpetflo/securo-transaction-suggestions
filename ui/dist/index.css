@@ -330,6 +330,20 @@ html, body {
 .checkbox-grid { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .section-note { margin: 0; font-size: 12.5px; color: var(--muted-foreground); }
 .divider { height: 1px; background: var(--border); margin: 2px 0; }
+.input-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.schedule-runs { font-size: 12.5px; font-weight: 550; }
+.schedule-preview { display: flex; flex-direction: column; gap: 3px; min-height: 16px; }
+.schedule-status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 3px);
+  background: var(--background);
+}
+.schedule-error { color: var(--destructive); }
+.time-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 
 .spinner {
   display: inline-block;
