@@ -91,6 +91,10 @@ class SecuroApi:
             raise ApiError(0, "Securo did not provide an API token for this plugin call.")
 
     def request(self, method: str, path: str, *, params=None, body=None, timeout: int = 50):
+        # `api_url` already ends in `/api`; paths here are written in full so
+        # they read like the API's own routes. Don't double the prefix.
+        if self.base.endswith("/api") and path.startswith("/api/"):
+            path = path[4:]
         url = self.base + path
         if params:
             clean = {k: v for k, v in params.items() if v is not None}
