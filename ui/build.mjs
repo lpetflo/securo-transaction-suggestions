@@ -21,6 +21,8 @@ for (const [name, source] of [['sdk', sdk], ['app', app]]) {
 }
 
 mkdirSync(join(root, 'dist'), { recursive: true })
-writeFileSync(join(root, 'dist/index.js'), `${sdk.trimEnd()}\n\n${app.trimEnd()}\n`)
+// The semicolon matters: the SDK ends with `})(window)` and the app starts
+// with `(function () {`, which without it parses as calling the SDK's result.
+writeFileSync(join(root, 'dist/index.js'), `${sdk.trimEnd()}\n;\n${app.trimEnd()}\n`)
 writeFileSync(join(root, 'dist/index.css'), readFileSync(join(root, 'src/styles.css'), 'utf8'))
 console.log('built ui/dist/index.js and ui/dist/index.css')

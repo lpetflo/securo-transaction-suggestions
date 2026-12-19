@@ -196,7 +196,7 @@
 
   global.SecuroPlugin = { connect: connect, SDK_MAJOR: SDK_MAJOR }
 })(window)
-
+;
 /* Transaction suggestions page (vanilla JS, bundled with the bridge SDK).
  * Runs inside a sandboxed iframe: every call to Securo goes through `bridge`. */
 (function () {
