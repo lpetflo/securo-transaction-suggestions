@@ -97,4 +97,4 @@ python3 -m unittest discover -s tests -v
 
 ## License
 
-MIT
+[AGPL-3.0-only](LICENSE), the same license as Securo. `ui/vendor/securo-plugin-sdk.js` is copied from Securo's `packages/plugin-sdk` and stays under Securo's AGPL-3.0 license.
