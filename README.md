@@ -54,6 +54,7 @@ The plugin's runtime uses only the Python standard library (`runtime.lockfile` i
   - whether to also review already-categorized transactions
   - which fields the AI may suggest
   - free-text instructions for the AI (for example naming conventions for payees)
+  - how long the AI may take per analysis, in seconds (10–600), for slow providers
 - **Automatic analysis (optional):** install the plugin's *Scheduled analysis* connection (plugin page → Connections). It runs once a day on the plugin runner, using the same settings and feedback, and stores suggestions for review. It never applies changes on its own.
 
 ## Permissions and privacy

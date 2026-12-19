@@ -78,7 +78,9 @@ class FakeApi:
         return f"{prefix}-{self.sequence}"
 
     def request(self, method, path, *, params=None, body=None, timeout=50):
-        self.calls.append({"method": method, "path": path, "params": copy.deepcopy(params), "body": copy.deepcopy(body)})
+        self.calls.append(
+            {"method": method, "path": path, "params": copy.deepcopy(params), "body": copy.deepcopy(body), "timeout": timeout}
+        )
         if path.startswith("/plugin-store/"):
             return self._store(method, path, params, body)
         if method == "GET" and path == "/api/transactions":
@@ -348,6 +350,40 @@ class AnalyzeTests(PluginTestCase):
         tx_call = next(c for c in self.api.calls if c["path"] == "/api/transactions")
         self.assertEqual(tx_call["params"]["uncategorized"], "true")
         self.assertEqual(tx_call["params"]["limit"], 100)
+
+    def test_ai_timeout_setting_reaches_the_completion_request(self):
+        self.api.ai_replies = [ai_json([])]
+
+        def settings_with(value):
+            return {"collection": "settings", "key": "config", "version": 1, "data": {"ai_timeout_seconds": value}}
+
+        def completion_call():
+            calls = [c for c in self.api.calls if c["path"] == "/api/plugin-ai/complete"]
+            return calls[-1]
+
+        self.api.records[("settings", "config")] = settings_with(120)
+        run = self.analyze()
+        self.assertEqual(run["status"], "done")
+        call = completion_call()
+        self.assertEqual(call["body"]["timeout_seconds"], 120)
+        # The plugin waits a little longer than the time it asks the AI for.
+        self.assertEqual(call["timeout"], 130)
+
+        self.api.ai_replies = [ai_json([])]
+        self.api.records[("settings", "config")] = settings_with(5000)
+        self.assertEqual(self.analyze()["status"], "done")
+        self.assertEqual(completion_call()["body"]["timeout_seconds"], 600)
+
+        self.api.ai_replies = [ai_json([])]
+        self.api.records[("settings", "config")] = settings_with("nonsense")
+        self.assertEqual(self.analyze()["status"], "done")
+        self.assertEqual(completion_call()["body"]["timeout_seconds"], 45)
+
+        # No record at all: the default of 45 seconds applies.
+        self.api.ai_replies = [ai_json([])]
+        self.api.records.pop(("settings", "config"))
+        self.assertEqual(self.analyze()["status"], "done")
+        self.assertEqual(completion_call()["body"]["timeout_seconds"], 45)
 
     def test_a_second_run_does_not_repeat_seen_suggestions_and_learns_from_decisions(self):
         first = [

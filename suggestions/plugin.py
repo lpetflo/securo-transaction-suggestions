@@ -41,6 +41,7 @@ DEFAULT_SETTINGS = {
     "include_categorized": True,
     "fields": list(FIELDS),
     "guidance": "",
+    "ai_timeout_seconds": 45,
 }
 MAX_BATCH = 25
 PAYEE_PROMPT_LIMIT = 120
@@ -247,6 +248,8 @@ def load_settings(api: SecuroApi) -> tuple[dict, int | None]:
         if picked:
             settings["fields"] = picked
     settings["guidance"] = _clean_multiline(raw.get("guidance"), 2000)
+    # Seconds one AI completion may take; Securo clamps it the same way.
+    settings["ai_timeout_seconds"] = _clamp_int(raw.get("ai_timeout_seconds"), 45, 10, 600)
     version = record.get("version") if record else None
     return settings, version
 
@@ -683,11 +686,17 @@ def analyze(api: SecuroApi, context, *, trigger: str) -> dict:
         prompt = _build_prompt(
             api, settings, candidates, categories, groups, list(payees_by_id.values()), past, today
         )
-        body = {"prompt": prompt, "system": SYSTEM_PROMPT, "temperature": 0.1}
+        ai_timeout = settings["ai_timeout_seconds"]
+        body = {
+            "prompt": prompt,
+            "system": SYSTEM_PROMPT,
+            "temperature": 0.1,
+            "timeout_seconds": ai_timeout,
+        }
         if settings.get("agent_id"):
             body["agent_id"] = settings["agent_id"]
         try:
-            answer = api.request("POST", "/api/plugin-ai/complete", body=body, timeout=55)
+            answer = api.request("POST", "/api/plugin-ai/complete", body=body, timeout=ai_timeout + 10)
         except ApiError as exc:
             if exc.status == 409:
                 raise ValueError(

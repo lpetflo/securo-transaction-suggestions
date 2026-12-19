@@ -268,6 +268,8 @@
       maxTransactionsHint: '1 to 25. Smaller batches answer faster and more carefully.',
       lookbackDays: 'Look back (days)',
       minConfidence: 'Minimum confidence',
+      aiTimeout: 'AI timeout (seconds)',
+      aiTimeoutHint: '10 to 600. Raise it when your AI provider answers slowly.',
       includeCategorized: 'Also review transactions that already have a category, payee and description',
       fieldsLabel: 'Fields the AI may suggest',
       guidance: 'Instructions for the AI',
@@ -347,6 +349,8 @@
       maxTransactionsHint: '1 bis 25. Kleinere Stapel antworten schneller und sorgfältiger.',
       lookbackDays: 'Zeitraum (Tage)',
       minConfidence: 'Mindestsicherheit',
+      aiTimeout: 'KI-Zeitlimit (Sekunden)',
+      aiTimeoutHint: '10 bis 600. Erhöhe den Wert, wenn dein KI-Anbieter langsam antwortet.',
       includeCategorized: 'Auch Transaktionen prüfen, die schon Kategorie, Empfänger und Beschreibung haben',
       fieldsLabel: 'Felder, die die KI vorschlagen darf',
       guidance: 'Anweisungen für die KI',
@@ -504,6 +508,7 @@
       include_categorized: raw.include_categorized !== false,
       fields: fields,
       guidance: typeof raw.guidance === 'string' ? raw.guidance.slice(0, 2000) : '',
+      ai_timeout_seconds: num(raw.ai_timeout_seconds, 45, 10, 600),
     }
   }
 
@@ -1073,6 +1078,15 @@
     grid.appendChild(el('div', { class: 'field-row' },
       el('label', { class: 'field-label', for: 'min-confidence', text: t('minConfidence') }),
       confInput
+    ))
+
+    var timeoutInput = el('input', { class: 'input', id: 'ai-timeout', type: 'number', min: '10', max: '600', step: '5', disabled: disabled })
+    timeoutInput.value = String(draft.ai_timeout_seconds)
+    timeoutInput.addEventListener('input', function () { draft.ai_timeout_seconds = timeoutInput.value })
+    grid.appendChild(el('div', { class: 'field-row' },
+      el('label', { class: 'field-label', for: 'ai-timeout', text: t('aiTimeout') }),
+      timeoutInput,
+      el('span', { class: 'field-hint', text: t('aiTimeoutHint') })
     ))
     card.appendChild(grid)
 

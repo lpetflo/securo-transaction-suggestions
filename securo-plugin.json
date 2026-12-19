@@ -8,7 +8,7 @@
     "en": "Reviews your transactions with your workspace's own AI agent and suggests better categories, payees, descriptions and notes. You accept, correct or decline each suggestion with feedback, and the plugin stores your decisions so the next review learns from them.",
     "de": "Prüft deine Transaktionen mit dem KI-Agenten deines Workspace und schlägt bessere Kategorien, Empfänger, Beschreibungen und Notizen vor. Du bestätigst, korrigierst oder lehnst jeden Vorschlag mit Feedback ab – das Plugin speichert deine Entscheidungen und lernt für die nächste Prüfung daraus."
   },
-  "version": "0.1.1",
+  "version": "0.2.0",
   "repository": "https://github.com/lpetflo/securo-transaction-suggestions",
   "license": "AGPL-3.0-only",
   "min_securo_version": "0.27.0",
