@@ -80,15 +80,31 @@ REVIEWED_LIST_LIMIT = 500
 #: How long one scheduled routine call may keep processing batches. The
 #: manifest timeout is 570 s, leaving the runner time to collect the result.
 ROUTINE_BUDGET_SECONDS = 480
+#: A window loop starts no further batch with less budget left than this: the
+#: AI would be cut off mid-answer. The next call, a minute later, continues.
+MIN_BATCH_SECONDS = 60
+#: The shortest and longest completion Securo accepts, in seconds.
+MIN_AI_TIMEOUT_SECONDS = 10
+MAX_AI_TIMEOUT_SECONDS = 600
+#: The longest prompt Securo's completion endpoint accepts, in characters.
+MAX_PROMPT_CHARS = 48000
 #: Async cron slots that passed this recently before activation still fire.
 ACTIVATION_GRACE_SECONDS = 120
 #: Retry delays after an AI failure inside a window (seconds), last repeated.
 RETRY_BACKOFF_SECONDS = (60, 300, 900, 1800)
+#: Retries of one cron run without a window; after them it waits for the next trigger.
+MAX_SINGLE_RETRIES = len(RETRY_BACKOFF_SECONDS)
+#: After giving up on the AI provider, cron times this close are skipped (seconds).
+PROVIDER_HOLD_SECONDS = 1800
+#: Provider errors that stay until the person fixes the agent's connection.
+PERMANENT_AI_ERRORS = ("auth", "not_supported")
 #: Heartbeat Securo allows between routine calls without an earlier hint.
 HEARTBEAT_SECONDS = 15 * 60
 #: Pause before looking for new transactions again inside an open window.
 WINDOW_RECHECK_SECONDS = 15 * 60
 SCAN_PAGE_SIZE = 100
+#: The most records one store list returns.
+STORE_LIST_LIMIT = 500
 MAX_SCAN_PAGES = 10
 
 SYSTEM_PROMPT = """You are a meticulous personal-finance assistant. You review bank transactions and propose concrete improvements to their category, payee, description or notes.
@@ -114,15 +130,29 @@ Include only the fields relevant to each suggestion, and only the suggestions wo
 class ApiError(Exception):
     """An HTTP error from Securo's API, with a safe message for the page."""
 
-    def __init__(self, status: int, message: str, retry_after: int | None = None):
+    def __init__(self, status: int, message: str, retry_after: int | None = None, code: str | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.retry_after = retry_after
+        self.code = code
+
+    @property
+    def transient(self) -> bool:
+        """Whether the same request may work in a moment (unreachable, busy, server error)."""
+        return self.status in (0, 408, 425, 429) or self.status >= 500
 
 
 class AnalyzeConfigError(ValueError):
-    """A problem the person has to fix (no AI agent, invalid setup)."""
+    """A problem the person has to fix (no AI agent, invalid setup).
+
+    With `hold`, the AI provider was asked and refused: frequent cron times
+    are skipped for a while instead of asking it again each time.
+    """
+
+    def __init__(self, message: str, hold: bool = False):
+        super().__init__(message)
+        self.hold = hold
 
 
 class AnalyzeRetryable(ValueError):
@@ -168,19 +198,20 @@ class SecuroApi:
                     return None
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = _error_detail(exc)
+            detail, code = _error_detail(exc)
             retry_after = None
             header = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
             if header and str(header).strip().isdigit():
                 retry_after = max(1, min(int(str(header).strip()), 3600))
-            raise ApiError(exc.code, detail, retry_after=retry_after) from None
+            raise ApiError(exc.code, detail, retry_after=retry_after, code=code) from None
         except urllib.error.URLError as exc:
             raise ApiError(0, "Could not reach Securo: " + str(getattr(exc, "reason", exc))[:200]) from None
         except TimeoutError:
             raise ApiError(0, "Securo did not answer in time.") from None
 
 
-def _error_detail(exc: "urllib.error.HTTPError") -> str:
+def _error_detail(exc: "urllib.error.HTTPError") -> tuple[str, str | None]:
+    """The error's message, and its code when Securo names one."""
     try:
         raw = exc.read().decode("utf-8", errors="replace")
     except Exception:  # noqa: BLE001
@@ -189,16 +220,18 @@ def _error_detail(exc: "urllib.error.HTTPError") -> str:
         parsed = json.loads(raw)
         detail = parsed.get("detail") if isinstance(parsed, dict) else None
         if isinstance(detail, dict):
-            return str(detail.get("message") or detail.get("code") or detail)[:500]
+            code = detail.get("code")
+            message = str(detail.get("message") or code or detail)[:500]
+            return message, code if isinstance(code, str) else None
         if isinstance(detail, str):
-            return detail[:500]
+            return detail[:500], None
         if isinstance(detail, list) and detail:
             first = detail[0]
             if isinstance(first, dict):
-                return str(first.get("msg") or first)[:500]
+                return str(first.get("msg") or first)[:500], None
     except ValueError:
         pass
-    return (raw or f"Request failed with status {exc.code}").strip()[:500]
+    return (raw or f"Request failed with status {exc.code}").strip()[:500], None
 
 
 # --- store helpers ---------------------------------------------------------------
@@ -225,6 +258,35 @@ def store_list(api: SecuroApi, collection: str, *, prefix: str | None = None, li
         "GET", _store_path(collection), params={"prefix": prefix, "limit": min(limit, 500)}
     )
     return data if isinstance(data, list) else []
+
+
+def store_list_all(api: SecuroApi, collection: str, name: str) -> list:
+    """Every record of a collection whose keys come from `_new_key(name)`, oldest first.
+
+    One list returns the 500 lowest keys and has no way to ask for the next
+    ones. The keys start with their creation time, so a full list is read
+    again in narrower time prefixes until each part fits.
+    """
+    base = name + "_"
+    rows = store_list(api, collection, limit=STORE_LIST_LIMIT)
+    if len(rows) < STORE_LIST_LIMIT:
+        return rows
+    low = next((str(r["key"]) for r in rows if str(r.get("key") or "").startswith(base)), base)
+    high = base + (_now() + timedelta(days=1)).strftime("%Y%m%dT%H%M%S")
+    stamp_end = len(high)
+
+    def narrow(prefix: str) -> list:
+        found = []
+        # The date and the time are digits, with one "T" between them.
+        for char in "T" if len(prefix) == len(base) + 8 else "0123456789":
+            child = prefix + char
+            if not low[: len(child)] <= child <= high[: len(child)]:
+                continue
+            part = store_list(api, collection, prefix=child, limit=STORE_LIST_LIMIT)
+            found += narrow(child) if len(part) >= STORE_LIST_LIMIT and len(child) < stamp_end else part
+        return found
+
+    return narrow(base)
 
 
 def store_put(api: SecuroApi, collection: str, key: str, data, expected_version: int | None = None) -> dict:
@@ -321,7 +383,9 @@ def load_settings(api: SecuroApi) -> tuple[dict, int | None]:
             settings["fields"] = picked
     settings["guidance"] = _clean_multiline(raw.get("guidance"), 2000)
     # Seconds one AI completion may take; Securo clamps it the same way.
-    settings["ai_timeout_seconds"] = _clamp_int(raw.get("ai_timeout_seconds"), 45, 10, 600)
+    settings["ai_timeout_seconds"] = _clamp_int(
+        raw.get("ai_timeout_seconds"), 45, MIN_AI_TIMEOUT_SECONDS, MAX_AI_TIMEOUT_SECONDS
+    )
     version = record.get("version") if record else None
     return settings, version
 
@@ -347,6 +411,26 @@ def _parse_ai_json(text: str):
         except ValueError:
             return None
     return None
+
+
+def _salvage_suggestions(text) -> list | None:
+    """The complete suggestions of an answer that was cut off, or None when it holds no list."""
+    import re
+
+    match = re.search(r'"suggestions"\s*:\s*\[', text) if isinstance(text, str) else None
+    if match is None:
+        return None
+    decoder = json.JSONDecoder()
+    items = []
+    position = match.end()
+    while True:
+        while position < len(text) and text[position] in " \t\r\n,":
+            position += 1
+        try:
+            item, position = decoder.raw_decode(text, position)
+        except ValueError:
+            return items
+        items.append(item)
 
 
 # --- context lists for the prompt -----------------------------------------------------
@@ -419,8 +503,8 @@ def _words(*texts) -> set:
     return found
 
 
-def _payees_for_prompt(by_id, candidates) -> list:
-    if len(by_id) <= PAYEE_PROMPT_LIMIT:
+def _payees_for_prompt(by_id, candidates, limit: int = PAYEE_PROMPT_LIMIT) -> list:
+    if len(by_id) <= limit:
         return sorted(by_id.values(), key=lambda p: p["name"].casefold())
     haystack = " ".join(
         (
@@ -438,7 +522,12 @@ def _payees_for_prompt(by_id, candidates) -> list:
         hit = 2 if len(name) >= 3 and name in haystack else 0
         return (-(hit + (1 if payee["is_favorite"] else 0) + (1 if payee["source"] == "manual" else 0)), name)
 
-    return sorted(by_id.values(), key=score)[:PAYEE_PROMPT_LIMIT]
+    return sorted(by_id.values(), key=score)[:limit]
+
+
+def _is_category_split(tx) -> bool:
+    """Whether the amount is split across categories: such a row can't take a single one."""
+    return bool(tx.get("has_category_lines") or tx.get("category_lines"))
 
 
 def _current_payee_label(tx) -> str:
@@ -557,7 +646,7 @@ def _display_value(suggestion: dict) -> str:
     return str(proposed.get("value") or "")
 
 
-def _past_decisions(suggestions, candidates) -> list:
+def _past_decisions(suggestions, candidates, limit: int = PAST_DECISIONS_LIMIT) -> list:
     decided = [
         s for s in suggestions
         if isinstance(s, dict) and s.get("status") in ("accepted", "declined") and s.get("decided_at")
@@ -574,7 +663,7 @@ def _past_decisions(suggestions, candidates) -> list:
         overlap = sum(1 for word in tokens if word in text)
         return (-overlap, -_timestamp(s.get("decided_at")))
 
-    picked = sorted(decided, key=score)[:PAST_DECISIONS_LIMIT]
+    picked = sorted(decided, key=score)[:limit]
     picked.sort(key=lambda s: _timestamp(s.get("decided_at")))
     return picked
 
@@ -606,10 +695,13 @@ def _past_decisions_text(decisions: list) -> str:
     return "\n".join(lines) if lines else "(none yet)"
 
 
-def _build_prompt(api: SecuroApi, settings: dict, candidates: list, categories, groups, payees, past, today) -> str:
+def _build_prompt(
+    api: SecuroApi, settings: dict, candidates: list, categories, groups, payees, past, today,
+    payee_limit: int = PAYEE_PROMPT_LIMIT,
+) -> str:
     assignable = _assignable_categories(categories)
     visible_groups = sorted((g for g in groups.values() if not g.get("is_hidden")), key=lambda g: g["name"].casefold())
-    payee_list = _payees_for_prompt({p["id"]: p for p in payees}, candidates)
+    payee_list = _payees_for_prompt({p["id"]: p for p in payees}, candidates, payee_limit)
 
     cat_lines = "\n".join(
         f"- {c['id']} | {c['name']} | group: {(c['group_name'] or '-')}{' (income)' if c['is_income'] else ''}"
@@ -630,10 +722,14 @@ def _build_prompt(api: SecuroApi, settings: dict, candidates: list, categories, 
         payee_label = _current_payee_label(tx) or "-"
         linked = " [linked]" if tx.get("payee_id") else (" [text only]" if payee_label != "-" else "")
         notes = _clean_text(tx.get("notes"), 200) or "-"
+        category_label = (
+            "split across several categories, don't suggest one" if _is_category_split(tx)
+            else f"{cat_name} / {group_name}"
+        )
         tx_lines.append(
             f"- {tx['id']} | {tx.get('date')} | {tx.get('amount')} {tx.get('currency')} | {tx.get('type')}"
             f' | "{_clean_text(tx.get("description"), 200)}" | payee: {payee_label}{linked}'
-            f" | category: {cat_name} / {group_name} | notes: {notes}"
+            f" | category: {category_label} | notes: {notes}"
         )
 
     guidance = settings.get("guidance") or ""
@@ -649,6 +745,37 @@ def _build_prompt(api: SecuroApi, settings: dict, candidates: list, categories, 
         + "\n".join(tx_lines)
         + "\n\nSuggest improvements for these transactions as JSON."
     )
+
+
+def _fit_prompt(
+    api: SecuroApi, settings: dict, candidates: list, categories, groups, payees, suggestions, today
+) -> tuple[str, int]:
+    """A prompt Securo accepts and how many of the candidates it asks about.
+
+    A long one gives up context first (older decisions, then payees that
+    match least), and only then leaves transactions for the next batch.
+    """
+    count = len(candidates)
+    past_limit, payee_limit = PAST_DECISIONS_LIMIT, PAYEE_PROMPT_LIMIT
+    while True:
+        batch = candidates[:count]
+        past = _past_decisions(suggestions, batch, past_limit)
+        prompt = _build_prompt(api, settings, batch, categories, groups, payees, past, today, payee_limit)
+        if len(prompt) <= MAX_PROMPT_CHARS:
+            return prompt, count
+        if past_limit > 10:
+            past_limit //= 2
+        elif payee_limit > 30:
+            payee_limit //= 2
+        elif count > 1:
+            count = count * 3 // 4
+        elif past_limit or payee_limit:
+            past_limit = payee_limit = 0
+        else:
+            raise AnalyzeConfigError(
+                "Your categories and instructions are too long for one AI request. "
+                "Shorten the instructions or hide categories you don't use."
+            )
 
 
 def _transactions_summary(tx) -> dict:
@@ -885,7 +1012,7 @@ def analyze_batch(
         if not settings["include_categorized"]:
             params["uncategorized"] = "true"
 
-        suggestion_records = store_list(api, SUGGESTIONS_COLLECTION, limit=500)
+        suggestion_records = store_list_all(api, SUGGESTIONS_COLLECTION, "sug")
         suggestions = [r["data"] for r in suggestion_records if isinstance(r.get("data"), dict)]
         seen_pairs = set()
         for s in suggestions:
@@ -918,6 +1045,8 @@ def analyze_batch(
                 open_fields = []
                 sigs = {}
                 for field in settings["fields"]:
+                    if field == "category" and _is_category_split(tx):
+                        continue
                     if (tx_id, field) in seen_pairs:
                         continue
                     signature = _review_signature(tx, field, settings)
@@ -942,7 +1071,9 @@ def analyze_batch(
 
         # Uncategorized transactions first, newest first within each group (API order).
         collected = len(candidates)
-        order = sorted(range(collected), key=lambda i: (candidates[i].get("category_id") is not None,))
+        order = sorted(range(collected), key=lambda i: (
+            candidates[i].get("category_id") is not None or _is_category_split(candidates[i]),
+        ))
         candidates = [candidates[i] for i in order][:limit]
         pending = [pending[i] for i in order][:limit]
         more_possible = collected > limit or (collected >= limit and more_pages_possible)
@@ -957,15 +1088,18 @@ def analyze_batch(
         groups, categories = _visible_categories(groups_raw)
         payees_raw = api.request("GET", "/api/payees")
         payees_by_id, payees_by_name = _payee_index(payees_raw)
-        past = _past_decisions(suggestions, candidates)
 
-        prompt = _build_prompt(
-            api, settings, candidates, categories, groups, list(payees_by_id.values()), past, today
+        prompt, asked = _fit_prompt(
+            api, settings, candidates, categories, groups, list(payees_by_id.values()), suggestions, today
         )
+        if asked < len(candidates):
+            candidates, pending = candidates[:asked], pending[:asked]
+            run["scanned"] = asked
+            more_possible = True
         ai_timeout = settings["ai_timeout_seconds"]
         if deadline is not None:
             remaining = deadline - _monotonic()
-            ai_timeout = max(5, min(ai_timeout, int(remaining) - 5))
+            ai_timeout = max(MIN_AI_TIMEOUT_SECONDS, min(ai_timeout, int(remaining) - 5))
         body = {
             "prompt": prompt,
             "system": SYSTEM_PROMPT,
@@ -984,15 +1118,22 @@ def analyze_batch(
                 ) from None
             if exc.status == 429:
                 raise AnalyzeRetryable(exc.message, retry_after=exc.retry_after) from None
-            if exc.status in (0, 408, 425) or exc.status >= 500:
+            if exc.code in PERMANENT_AI_ERRORS:
+                raise AnalyzeConfigError(exc.message, hold=True) from None
+            if exc.transient:
                 raise AnalyzeRetryable(exc.message or "The AI did not answer in time.") from None
             raise AnalyzeConfigError(exc.message) from None
 
         text = answer.get("text") if isinstance(answer, dict) else ""
         run["agent_name"] = answer.get("agent_name") if isinstance(answer, dict) else None
         parsed = _parse_ai_json(text if isinstance(text, str) else "")
+        cut_off = False
         if not isinstance(parsed, dict) or not isinstance(parsed.get("suggestions"), list):
-            raise AnalyzeRetryable("The AI didn't answer with the JSON list of suggestions. Try again or pick another agent.")
+            salvaged = _salvage_suggestions(text)
+            if salvaged is None:
+                raise AnalyzeRetryable("The AI didn't answer with the JSON list of suggestions. Try again or pick another agent.")
+            parsed = {"suggestions": salvaged}
+            cut_off = True
 
         tx_by_id = {tx["id"]: tx for tx in candidates}
         by_pair = {}
@@ -1003,6 +1144,8 @@ def analyze_batch(
             field = str(item.get("field") or "").strip()
             tx = tx_by_id.get(tx_id)
             if tx is None or field not in settings["fields"] or (tx_id, field) in seen_pairs:
+                continue
+            if field == "category" and _is_category_split(tx):
                 continue
             confidence = item.get("confidence")
             if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
@@ -1024,6 +1167,12 @@ def analyze_batch(
             key = (tx_id, field)
             if key not in by_pair or confidence > by_pair[key][0]["confidence"]:
                 by_pair[key] = (normalized, tx)
+
+        if cut_off and not by_pair:
+            raise AnalyzeRetryable(
+                "The AI's answer was cut off before it held a usable suggestion. "
+                "Lower the number of transactions per analysis in the settings."
+            )
 
         now = _now_iso()
         created = 0
@@ -1047,8 +1196,11 @@ def analyze_batch(
             store_put(api, SUGGESTIONS_COLLECTION, suggestion_id, doc)
             created += 1
 
+        # A cut-off answer says nothing about the pairs it doesn't mention: they stay open.
+        if cut_off:
+            more_possible = True
         marked_at = _now_iso()
-        for tx, month, open_fields, sigs in pending:
+        for tx, month, open_fields, sigs in [] if cut_off else pending:
             remaining_sigs = {f: sigs[f] for f in open_fields if (tx["id"], f) not in by_pair}
             if remaining_sigs:
                 reviewed.mark(month, tx, remaining_sigs, marked_at)
@@ -1060,13 +1212,19 @@ def analyze_batch(
         if suggestion_records:
             _prune(api, suggestion_records)
         return saved_run, more_possible
-    except Exception as exc:  # noqa: BLE001 - recorded, then raised to the caller
+    except Exception as error:  # noqa: BLE001 - recorded, then raised to the caller
+        exc = error
+        if isinstance(exc, ApiError) and exc.transient:
+            # Securo itself was busy or unreachable for a moment: worth another try.
+            exc = AnalyzeRetryable(exc.message, retry_after=exc.retry_after)
         message = str(exc)[:500] or "The analysis failed."
         run.update({"status": "failed", "finished_at": _now_iso(), "error": message})
         _record_run(api, run)
         _prune_runs(api)
         if isinstance(exc, (AnalyzeConfigError, AnalyzeRetryable)):
             exc.run = run
+        if exc is not error:
+            raise exc from None
         raise
 
 
@@ -1134,6 +1292,30 @@ def _retry_delay(failures_before: int, override: int | None = None) -> int:
         return max(15, min(int(override), 3600))
     index = max(0, min(failures_before, len(RETRY_BACKOFF_SECONDS) - 1))
     return RETRY_BACKOFF_SECONDS[index]
+
+
+def _give_up_until_next_trigger(state: dict, message: str, now_utc: datetime, *, hold: bool) -> None:
+    state.update({
+        "phase": "config_error", "last_error": _clean_text(message, 500) or "The analysis failed.",
+        "retry_after": None, "retry_mode": None, "consecutive_failures": 0,
+        "hold_until": _iso(now_utc + timedelta(seconds=PROVIDER_HOLD_SECONDS)) if hold else None,
+    })
+
+
+def _plan_single_retry(state: dict, message: str, now_utc: datetime, override: int | None = None) -> datetime | None:
+    """When to repeat a failed cron run, or None once it gave up until the next trigger."""
+    failures = int(state.get("consecutive_failures") or 0) + 1
+    if failures > MAX_SINGLE_RETRIES:
+        _give_up_until_next_trigger(state, message, now_utc, hold=True)
+        return None
+    retry_at = now_utc + timedelta(seconds=_retry_delay(failures - 1, override))
+    state.update({
+        "phase": "retry", "consecutive_failures": failures,
+        "retry_after": _iso(retry_at), "retry_mode": "single",
+        "last_error": _clean_text(message, 500) or "The analysis failed.",
+        "next_run_at": _iso(retry_at), "next_trigger_kind": "retry",
+    })
+    return retry_at
 
 
 def _new_cycle(now_utc: datetime, trigger: str) -> dict:
@@ -1213,7 +1395,15 @@ def _run_scheduled(
     def window_open(moment: datetime) -> bool:
         return window_enabled and _sched().window_contains(moment.astimezone(tz), window_start, window_end)
 
+    def held_until() -> datetime | None:
+        """Until when the AI provider isn't asked again after it refused, if it did."""
+        hold = _sched().parse_iso(state.get("hold_until")) if state.get("phase") == "config_error" else None
+        return hold if hold is not None and hold > now_utc else None
+
     def next_trigger(after: datetime) -> tuple[datetime | None, str | None]:
+        hold = held_until()
+        if hold is not None:
+            after = max(after, hold - timedelta(seconds=1))
         return _next_trigger_after(schedule, tz, after)
 
     def idle_after(after: datetime) -> tuple[datetime | None, str | None]:
@@ -1261,6 +1451,7 @@ def _run_scheduled(
             "retry_after": None,
             "retry_mode": None,
             "consecutive_failures": 0,
+            "hold_until": None,
             "last_error": None,
             "phase": "idle",
             "next_run_at": None,
@@ -1277,6 +1468,8 @@ def _run_scheduled(
             if last_slot is None or latest > last_slot:
                 state["last_slot"] = _iso(latest)
                 if window_enabled and not _sched().occurrence_in_window(latest, tz, window_start, window_end):
+                    state["last_skipped_at"] = _iso(latest)
+                elif held_until() is not None:
                     state["last_skipped_at"] = _iso(latest)
                 else:
                     slot_due = True
@@ -1352,10 +1545,7 @@ def _run_scheduled(
             )
         except AnalyzeConfigError as exc:
             _record_batch_summary(state, getattr(exc, "run", None), now_utc)
-            state.update({
-                "phase": "config_error", "last_error": _clean_text(str(exc), 500),
-                "retry_after": None, "retry_mode": None, "consecutive_failures": 0,
-            })
+            _give_up_until_next_trigger(state, str(exc), now_utc, hold=exc.hold)
             nxt, kind = next_trigger(now_utc)
             state["next_run_at"] = _iso(nxt)
             state["next_trigger_kind"] = kind
@@ -1363,21 +1553,19 @@ def _run_scheduled(
             return state, nxt
         except AnalyzeRetryable as exc:
             _record_batch_summary(state, getattr(exc, "run", None), now_utc)
-            failures = int(state.get("consecutive_failures") or 0) + 1
-            retry_at = now_utc + timedelta(seconds=_retry_delay(failures - 1, exc.retry_after))
-            state.update({
-                "phase": "retry", "consecutive_failures": failures,
-                "retry_after": _iso(retry_at), "retry_mode": "single",
-                "last_error": _clean_text(str(exc), 500),
-                "next_run_at": _iso(retry_at), "next_trigger_kind": "retry",
-            })
+            retry_at = _plan_single_retry(state, str(exc), now_utc, exc.retry_after)
+            if retry_at is None:
+                retry_at, kind = next_trigger(now_utc)
+                state["next_run_at"] = _iso(retry_at)
+                state["next_trigger_kind"] = kind
             save_schedule_state(api, state)
             return state, retry_at
         except Exception as exc:
-            state["phase"] = "retry"
-            state["last_error"] = _clean_text(str(exc), 500) or "The analysis failed."
-            state["retry_after"] = None
-            state["retry_mode"] = None
+            # The cron time is already consumed: without a retry this run would be lost.
+            if _plan_single_retry(state, str(exc), now_utc) is None:
+                nxt, kind = next_trigger(now_utc)
+                state["next_run_at"] = _iso(nxt)
+                state["next_trigger_kind"] = kind
             save_schedule_state(api, state)
             raise
         state.update({
@@ -1399,7 +1587,7 @@ def _run_scheduled(
             _finish_cycle(state, "window_closed", current)
             state["phase"] = "idle"
             break
-        if _monotonic() >= deadline:
+        if deadline - _monotonic() < MIN_BATCH_SECONDS:
             state["phase"] = "in_window"
             state["next_run_at"] = _iso(current)
             state["next_trigger_kind"] = "window"
@@ -1413,10 +1601,7 @@ def _run_scheduled(
         except AnalyzeConfigError as exc:
             _record_batch_summary(state, getattr(exc, "run", None), current)
             _finish_cycle(state, "error", current)
-            state.update({
-                "phase": "config_error", "last_error": _clean_text(str(exc), 500),
-                "retry_after": None, "retry_mode": None, "consecutive_failures": 0,
-            })
+            _give_up_until_next_trigger(state, str(exc), current, hold=exc.hold)
             nxt, kind = next_trigger(current)
             state["next_run_at"] = _iso(nxt)
             state["next_trigger_kind"] = kind
@@ -1600,6 +1785,19 @@ def _resolve_payee_choice(api: SecuroApi, tx_id: str, final: dict) -> dict:
     return {"kind": "existing", "payee_id": pid, "payee_name": name}
 
 
+def _changed_since(suggestion: dict, field: str, tx: dict, final: dict) -> bool:
+    """Whether the transaction's value is neither what the suggestion saw nor what it would set."""
+    seen = suggestion.get("current")
+    if not isinstance(seen, dict) or field not in FIELDS:
+        return False
+    fresh = _current_value(tx, field, {}, {})
+    if field in ("category", "payee"):
+        same = seen.get(field + "_id") == fresh.get(field + "_id")
+    else:
+        same = str(seen.get("value") or "").strip() == str(fresh.get("value") or "").strip()
+    return not same and not _same_value(field, fresh, final)
+
+
 def apply_suggestion(api: SecuroApi, args: dict) -> dict:
     suggestion_id = args.get("suggestion_id")
     if not isinstance(suggestion_id, str) or not suggestion_id:
@@ -1618,6 +1816,23 @@ def apply_suggestion(api: SecuroApi, args: dict) -> dict:
     final = override if isinstance(override, dict) else suggestion.get("proposed")
     if not isinstance(final, dict):
         raise ValueError("The suggestion has no proposed value.")
+
+    tx = api.request("GET", "/api/transactions/" + urllib.parse.quote(tx_id, safe=""))
+    if isinstance(tx, dict) and _changed_since(suggestion, field, tx, final):
+        # Someone edited the transaction meanwhile. Nothing is overwritten: the
+        # suggestion shows the new value, and accepting it again is a decision
+        # made knowing it.
+        groups, categories = {}, {}
+        if field == "category":
+            groups, categories = _visible_categories(api.request("GET", "/api/category-groups"))
+        suggestion["current"] = _current_value(tx, field, categories, groups)
+        suggestion["transaction"] = _transactions_summary(tx)
+        saved = store_put(api, SUGGESTIONS_COLLECTION, suggestion_id, suggestion, record.get("version"))
+        return {
+            "ok": False,
+            "changed": True,
+            "suggestion": saved.get("data") if isinstance(saved, dict) else suggestion,
+        }
 
     if field == "category":
         applied = _resolve_category_choice(api, tx_id, final)

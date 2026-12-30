@@ -245,6 +245,7 @@
       feedbackLabel: 'Feedback (optional)',
       feedbackPlaceholder: 'Why is this right or wrong? Your note is stored and used in future analyses.',
       acceptedToast: 'Suggestion applied',
+      changedToast: 'This transaction was changed in the meantime, so nothing was applied. The card now shows its current value; accept again to replace it.',
       declinedToast: 'Suggestion declined',
       analyzedToast: 'Analysis finished: {count} new suggestions',
       correctCategory: 'Apply this category instead',
@@ -356,6 +357,7 @@
       feedbackLabel: 'Feedback (optional)',
       feedbackPlaceholder: 'Warum ist der Vorschlag richtig oder falsch? Deine Notiz wird gespeichert und in künftigen Analysen verwendet.',
       acceptedToast: 'Vorschlag übernommen',
+      changedToast: 'Die Transaktion wurde inzwischen geändert, daher wurde nichts übernommen. Die Karte zeigt jetzt den aktuellen Wert; nimm den Vorschlag erneut an, um ihn zu ersetzen.',
       declinedToast: 'Vorschlag abgelehnt',
       analyzedToast: 'Analyse fertig: {count} neue Vorschläge',
       correctCategory: 'Stattdessen diese Kategorie übernehmen',
@@ -655,6 +657,46 @@
     return { groups: groups, categories: categories }
   }
 
+  // One list returns at most this many records, the lowest keys first.
+  var LIST_LIMIT = 500
+
+  // Every suggestion, also beyond one list. The keys start with their creation
+  // time, so a full list is read again in narrower time prefixes until each
+  // part fits (the plugin's `store_list_all` does the same).
+  async function listSuggestions() {
+    var base = 'sug_'
+    var rows = (await bridge.store.list('suggestions', { limit: LIST_LIMIT })) || []
+    if (rows.length < LIST_LIMIT) return rows
+    var first = rows.find(function (r) { return String(r.key).indexOf(base) === 0 })
+    var low = first ? String(first.key) : base
+    var tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
+    var high = base + tomorrow.toISOString().slice(0, 19).replace(/[-:]/g, '')
+
+    async function narrow(prefix) {
+      var found = []
+      // The date and the time are digits, with one "T" between them.
+      var chars = prefix.length === base.length + 8 ? 'T' : '0123456789'
+      for (var i = 0; i < chars.length; i++) {
+        var child = prefix + chars[i]
+        if (child < low.slice(0, child.length) || child > high.slice(0, child.length)) continue
+        var part = (await bridge.store.list('suggestions', { prefix: child, limit: LIST_LIMIT })) || []
+        found = found.concat(part.length >= LIST_LIMIT && child.length < high.length ? await narrow(child) : part)
+      }
+      return found
+    }
+    return narrow(base)
+  }
+
+  // The newest run first. The store lists the oldest first, so all of the kept
+  // runs (200) have to be read to find it.
+  async function listRuns() {
+    var rows = (await bridge.store.list('runs', { limit: LIST_LIMIT })) || []
+    return rows
+      .map(function (r) { return r && r.data })
+      .filter(Boolean)
+      .sort(function (a, b) { return String(b.started_at || '').localeCompare(String(a.started_at || '')) })
+  }
+
   async function loadAll(silent) {
     if (!silent) {
       state.loading = true
@@ -662,17 +704,20 @@
       render()
     }
     try {
+      // The plugin's own records are the page: when they can't be read it says
+      // so, instead of looking empty or offering default settings to save. A
+      // record that doesn't exist yet reads as null and is no error.
       var results = await Promise.all([
-        bridge.store.get('settings', 'config').catch(function () { return null }),
-        bridge.store.list('suggestions', { limit: 500 }).catch(function () { return [] }),
-        bridge.store.list('runs', { limit: 20 }).catch(function () { return [] }),
+        bridge.store.get('settings', 'config'),
+        listSuggestions(),
+        listRuns(),
         bridge.api.get('/api/category-groups').catch(function () { return [] }),
         bridge.api.get('/api/payees').catch(function () { return [] }),
         bridge.api.get('/api/plugin-ai/agents').catch(function (err) {
           state.agentsError = err && err.message ? err.message : String(err)
           return null
         }),
-        bridge.store.get('settings', 'schedule').catch(function () { return null }),
+        bridge.store.get('settings', 'schedule'),
         bridge.store.get('schedule', 'state').catch(function () { return null }),
       ])
       var settingsRecord = results[0]
@@ -680,10 +725,7 @@
       state.settingsVersion = settingsRecord ? settingsRecord.version : null
       state.draft = cloneSettings(state.settings)
       state.suggestions = (results[1] || []).map(function (r) { return r && r.data }).filter(Boolean)
-      state.runs = (results[2] || [])
-        .map(function (r) { return r && r.data })
-        .filter(Boolean)
-        .sort(function (a, b) { return String(b.started_at || '').localeCompare(String(a.started_at || '')) })
+      state.runs = results[2]
       var flattened = flattenGroups(results[3])
       state.groups = flattened.groups
       state.categories = flattened.categories
@@ -699,6 +741,7 @@
       state.scheduleState = results[7] && results[7].data ? results[7].data : null
       state.schedulePreview = null
       state.loading = false
+      state.loadError = null
       render()
       refreshSchedulePreview()
     } catch (err) {
@@ -750,9 +793,7 @@
       state.analyzeError = err && err.message ? err.message : String(err)
       bridge.toast(state.analyzeError, 'error')
       try {
-        var runs = await bridge.store.list('runs', { limit: 20 })
-        state.runs = (runs || []).map(function (r) { return r && r.data }).filter(Boolean)
-          .sort(function (a, b) { return String(b.started_at || '').localeCompare(String(a.started_at || '')) })
+        state.runs = await listRuns()
       } catch (ignored) { /* the error banner already says what happened */ }
     } finally {
       state.busy = null
@@ -805,6 +846,11 @@
         proposed: proposal,
         feedback: feedback,
       })
+      if (result && result.changed && result.suggestion) {
+        restoreSuggestion(result.suggestion, edit, feedback)
+        bridge.toast(t('changedToast'), 'info')
+        return
+      }
       replaceSuggestion(result && result.suggestion ? result.suggestion : optimistic)
       bridge.toast(t('acceptedToast'), 'success')
     } catch (err) {
