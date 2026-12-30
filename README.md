@@ -46,7 +46,7 @@ The plugin's runtime uses only the Python standard library (`runtime.lockfile` i
 ## Using it
 
 - **Analyze transactions** asks the selected agent to review up to 25 recent transactions you have not decided on yet. Uncategorized transactions come first. Suggestions appear under **Pending**.
-- **Accept** applies the change to the transaction. **Change…** lets you pick another category or payee, or edit the text, before accepting. **Decline** leaves the transaction untouched.
+- **Accept** applies the change to the transaction. **Change…** lets you pick another category or payee, or edit the text, before accepting. If the transaction's value was changed since the suggestion was made, nothing is overwritten: the card shows the new value and you decide again. **Decline** leaves the transaction untouched.
 - **Feedback** is optional and stored with every decision. Declining something with "this payee is already right" or correcting a category teaches the next run; declined transaction/field pairs are not suggested again automatically.
 - **History** shows every accepted and declined suggestion with your feedback, and reminds you that it is used for future analyses.
 - **Settings** are stored per workspace:
@@ -78,7 +78,9 @@ A routine call has a time budget of about 8 minutes. If the window is still open
 
 Manual analysis (the **Analyze transactions** button and Securo's **Run now** on the routine) always runs immediately, ignores cron and the window, and processes one batch. It does not consume a cron slot.
 
-Progress is tracked so loops never spin on the same transactions: after a successful AI answer, every transaction/field pair in the batch that produced no suggestion is recorded as *reviewed* under the current values and review settings. Repeated batches and calls skip those pairs. Changing the transaction (for example its description or category), editing the AI instructions, the allowed fields, the minimum confidence or the chosen agent makes the affected pairs eligible again. Failed AI calls (rate limits, timeouts, malformed answers) mark nothing and are retried with a backoff (60 s, 5 min, 15 min, then every 30 min) while the window is open; a missing AI agent pauses the schedule until its next trigger.
+Progress is tracked so loops never spin on the same transactions: after a successful AI answer, every transaction/field pair in the batch that produced no suggestion is recorded as *reviewed* under the current values and review settings. Repeated batches and calls skip those pairs. Changing the transaction (for example its description or category), editing the AI instructions, the allowed fields, the minimum confidence or the chosen agent makes the affected pairs eligible again. Failed AI calls (rate limits, timeouts, malformed answers) mark nothing and are retried with a backoff (60 s, 5 min, 15 min, then every 30 min) while the window is open; without a window a cron run is retried four times and then waits for the next cron time. A missing AI agent or credentials the AI provider rejects pause the schedule until its next trigger; after the provider refused or the retries ran out, cron times within the next 30 minutes are skipped.
+
+When a request would be too long for Securo, older decisions and less likely payees are left out first, then transactions wait for the next batch. If the AI's answer is cut off, its complete suggestions are kept and the other pairs are asked again. A transaction split across categories gets no category suggestion.
 
 The Settings tab also shows a live preview of the next three runs in the workspace timezone (validated by the read-only `preview_schedule` action), the current scheduler status, the last window cycle summary and any error.
 
@@ -117,6 +119,9 @@ node ui/build.mjs
 
 # Plugin logic tests (standard library unittest; no server needed)
 python3 -m unittest discover -s tests -v
+
+# Page tests against the built bundle (Node's own test runner, no dependencies)
+node --test tests/test_page.mjs
 ```
 
 - `suggestions/plugin.py` — the runner entrypoint (`action` and `routine` methods), analysis/decision logic, reviewed-progress tracking and the scheduler
@@ -126,6 +131,8 @@ python3 -m unittest discover -s tests -v
 - `tests/test_plugin.py` — unit tests with an in-memory fake Securo API
 - `tests/test_schedule.py` — cron, window and schedule-document tests
 - `tests/test_scheduler.py` — runtime tests for looping, retries, overnights, budget continuation and reviewed progress
+- `tests/test_robustness.py` — failed and cut-off runs, size limits, split transactions and edits made in the meantime
+- `tests/test_page.mjs` — the built page against a fake host
 
 ## License
 

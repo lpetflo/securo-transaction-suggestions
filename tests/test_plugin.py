@@ -109,6 +109,12 @@ class FakeApi:
                 "text": text, "agent_id": "agent-1", "agent_name": "Test Agent",
                 "usage": {"input_tokens": 10, "output_tokens": 5}, "latency_ms": 12,
             }
+        if method == "GET" and path.startswith("/api/transactions/"):
+            tx_id = path.rsplit("/", 1)[1]
+            tx = next((t for t in self.transactions if t["id"] == tx_id), None)
+            if tx is None:
+                raise mod.ApiError(404, "Transaction not found")
+            return copy.deepcopy(tx)
         if method == "PATCH" and path.startswith("/api/transactions/"):
             tx_id = path.rsplit("/", 1)[1]
             tx = next((t for t in self.transactions if t["id"] == tx_id), None)
@@ -624,14 +630,14 @@ class DecideTests(PluginTestCase):
         self.assertEqual(len([p for p in self.api.payees if p["name"] == "Netflix"]), 1)
 
     def test_apply_description_and_notes(self):
-        for field, proposed, expected in [
-            ("description", {"value": "Netflix subscription"}, "Netflix subscription"),
-            ("notes", {"value": "Shared with Ana"}, "Shared with Ana"),
+        for field, current, proposed, expected in [
+            ("description", "NETFLIX.COM 1234", {"value": "Netflix subscription"}, "Netflix subscription"),
+            ("notes", "", {"value": "Shared with Ana"}, "Shared with Ana"),
         ]:
             self._seed(
                 {
                     "id": f"sug-{field}", "transaction_id": "t-1", "field": field,
-                    "transaction": {"description": "NETFLIX.COM 1234"}, "current": {"value": ""},
+                    "transaction": {"description": "NETFLIX.COM 1234"}, "current": {"value": current},
                     "proposed": proposed, "confidence": 80, "reason": "cleaner", "created_at": "x",
                 }
             )
@@ -642,7 +648,7 @@ class DecideTests(PluginTestCase):
         self._seed(
             {
                 "id": "sug-empty", "transaction_id": "t-1", "field": "description",
-                "transaction": {"description": "x"}, "current": {"value": ""},
+                "transaction": {"description": "x"}, "current": {"value": "Netflix subscription"},
                 "proposed": {"value": "   "}, "confidence": 80, "reason": "x", "created_at": "x",
             }
         )
